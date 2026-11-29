@@ -1,5 +1,6 @@
 """Advanced builder tests using real cfg templates."""
 
+import ast
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from re import findall
@@ -11,7 +12,7 @@ from timm.utils.clip_grad import dispatch_clip_grad
 
 from structcast_model.builders.torch import TorchLearnerBuilder
 from structcast_model.utils.base import load_any
-from tests import CFG_DIR
+from tests import CFG_DIR, FIXTURES_DIR
 import torch
 
 LEARNER_YAML = CFG_DIR / "torch" / "learners" / "ConvNeXtV2.yaml"
@@ -225,9 +226,9 @@ def test_inference_flow_function_takes_no_update_gate() -> None:
     compiled flow function can get the call wrong.
     """
     script = TorchLearnerBuilder.from_path(LEARNER_YAML)().scripts[0]
-    assert "def _flow_inference(image, label):" in script
-    assert "self._flow_inference(image, label)" in script
-    assert "def _flow_optimizer(__need_update__, image, label):" in script
+    assert "def _flow_inference(image, label, **kwargs):" in script
+    assert "self._flow_inference(image, label, **kwargs)" in script
+    assert "def _flow_optimizer(__need_update__, image, label, **kwargs):" in script
 
 
 def test_learner_script_exposes_properties() -> None:
@@ -573,6 +574,40 @@ def test_learner_rejects_an_input_named_like_a_flow_layer() -> None:
     with pytest.raises(SpecError, match='Name "label" is reserved by the generated PyTorch learner'):
         # `scripts` is a cached property: binding it is what runs the emission being rejected here.
         _ = TorchLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts
+
+
+def test_learner_rejects_an_input_or_a_stored_value_named_kwargs() -> None:
+    """`kwargs` is the batch entries no input declares: every step and flow function takes it as `**kwargs`.
+
+    An input of that name would be a duplicate parameter, a `SyntaxError` of the generated script; a stored
+    value of that name would hide the entries from the FLOW code after it.
+    """
+    linear = FIXTURES_DIR / "cfg" / "torch" / "LinearLearner.yaml"
+    declared = load_any(linear)
+    declared["INPUTS"] = ["x", "kwargs"]
+    declared["LEARNERS"][0]["FLOW"][1]["INPUTS"]["target"] = "kwargs"
+    declared["LEARNERS"][0]["INFERENCE_FLOW"][1][0]["target"] = "kwargs"
+    with pytest.raises(SpecError, match='Name "kwargs" is reserved by the generated PyTorch learner'):
+        _ = TorchLearnerBuilder(raw=declared, current_path=str(linear))().scripts
+
+    stored = load_any(linear)
+    stored["LEARNERS"][0]["FLOW"].insert(0, ["x", "kwargs"])
+    with pytest.raises(SpecError, match='A FLOW of the learner stores "kwargs"'):
+        _ = TorchLearnerBuilder(raw=stored, current_path=str(linear))().scripts
+
+
+def test_learner_names_its_construction_keywords_where_no_flow_reads_them_by_accident() -> None:
+    """A flow reads `kwargs` as the step's batch entries, so the construction keywords cannot share the name.
+
+    The flow functions are closures of `__init__`: one reading `kwargs` while `__init__` also bound it would
+    have been handed the keywords the learner was built with, in silence. No generated-code run can tell the
+    two names apart once every flow declares its own `**kwargs`, so the emitted signature is what is pinned.
+    """
+    script = TorchLearnerBuilder.from_path(LEARNER_YAML)().scripts[0]
+    (learner,) = [node for node in ast.parse(script).body if isinstance(node, ast.ClassDef)]
+    (init,) = [node for node in learner.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"]
+    assert init.args.kwarg is not None
+    assert init.args.kwarg.arg == "__kwargs__"
 
 
 def test_learner_rejects_a_flow_storing_a_value_named_like_a_model() -> None:
