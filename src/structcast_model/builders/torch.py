@@ -360,7 +360,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
             available |= set(info["stores"])
         binds = [
             "self._steps += 1",
-            f"__need_update__ = (self._steps + 1) % {self.accumulate_gradients} == 0"
+            f"__need_update__ = self._steps % {self.accumulate_gradients} == 0"
             if self.accumulate_gradients
             else "__need_update__ = True",
         ] + [f"{n} = self.{n}" for n in used]
