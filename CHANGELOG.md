@@ -1,3 +1,10 @@
+## [6.1.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.0.1...v6.1.0) (2026-11-29)
+
+
+### 💎 Features
+
+* **trainer:** add evaluate_models hook to BaseTrainer ([cba9cff](https://github.com/f6ra07nk14/structcast-model/commit/cba9cff9a35f2f65bbc702583446c531cbcb478a))
+
 ## [6.0.1](https://github.com/f6ra07nk14/structcast-model/compare/v6.0.0...v6.0.1) (2026-09-25)
 
 
