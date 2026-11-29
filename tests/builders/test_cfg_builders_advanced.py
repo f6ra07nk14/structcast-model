@@ -1,5 +1,6 @@
 """Advanced builder tests using real cfg templates."""
 
+import ast
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from re import findall
@@ -595,15 +596,18 @@ def test_learner_rejects_an_input_or_a_stored_value_named_kwargs() -> None:
         _ = TorchLearnerBuilder(raw=stored, current_path=str(linear))().scripts
 
 
-def test_learner_names_its_construction_keywords_where_no_flow_can_read_them() -> None:
+def test_learner_names_its_construction_keywords_where_no_flow_reads_them_by_accident() -> None:
     """A flow reads `kwargs` as the step's batch entries, so the construction keywords cannot share the name.
 
     The flow functions are closures of `__init__`: one reading `kwargs` while `__init__` also bound it would
-    have been handed the keywords the learner was built with, in silence.
+    have been handed the keywords the learner was built with, in silence. No generated-code run can tell the
+    two names apart once every flow declares its own `**kwargs`, so the emitted signature is what is pinned.
     """
     script = TorchLearnerBuilder.from_path(LEARNER_YAML)().scripts[0]
-    assert "    def __init__(self, model, **__kwargs__):" in script
-    assert "**kwargs):\n        device_type" not in script
+    (learner,) = [node for node in ast.parse(script).body if isinstance(node, ast.ClassDef)]
+    (init,) = [node for node in learner.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"]
+    assert init.args.kwarg is not None
+    assert init.args.kwarg.arg == "__kwargs__"
 
 
 def test_learner_rejects_a_flow_storing_a_value_named_like_a_model() -> None:

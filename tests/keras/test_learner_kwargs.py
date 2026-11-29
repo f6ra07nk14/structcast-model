@@ -106,3 +106,29 @@ def test_compiled_steps_take_the_kwargs_with_and_without_them(tmp_path: Path, mo
         assert float(compiled.inference_step(**batch)["loss"]) == pytest.approx(
             float(eager.inference_step(**batch)["loss"])
         )
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_an_entry_no_flow_reads_never_reaches_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compiled: bool
+) -> None:
+    """A file name, a scalar or a `None` in the batch is not the step's business unless a flow reads it.
+
+    The backend's step traces every argument it is given, and a mirrored strategy shards each like the
+    batch: a string entry crashed a jax-compiled step the moment it travelled, though it had been ignored
+    before. Only the entries a flow names are handed on, so these must change nothing -- while the entry
+    the flow does read, sent alongside them, still takes effect.
+    """
+    if compiled and keras.backend.backend() == "torch":
+        pytest.skip("The torch backend builds no compiled step.")
+    if compiled:
+        monkeypatch.setattr(select_backend_adapter(), "compile_kw", {})
+    learner = _learner(tmp_path)
+    unread = {"path": "a.png", "weight": 1.5, "nothing": None}
+    plain = _loss(learner.model)
+    assert float(learner.inference_step(**BATCH, **unread)["loss"]) == pytest.approx(plain)
+    assert float(learner.inference_step(**BATCH, **unread, scale=2.0)["loss"]) == pytest.approx(
+        _loss(learner.model, 2.0)
+    )
+    expected = _loss(learner.model, 2.0)  # before the step: the step updates the weights it reads
+    assert float(learner.training_step(**BATCH, **unread, scale=2.0)["loss"]) == pytest.approx(expected)

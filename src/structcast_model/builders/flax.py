@@ -491,8 +491,8 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
 
         The batch entries no input declares reach every flow as the dict `kwargs`, the step's own. It is
         a plain parameter and not `**kwargs` because `flax.nnx.value_and_grad` cannot resolve the
-        keywords of a call to a variadic parameter; without the parameter a flow reading `kwargs` would
-        close over the construction keywords of `__init__` instead.
+        keywords of a call to a variadic parameter. A flow is a sibling function of `__init__`, so
+        without the parameter one reading `kwargs` would find no such name at all.
         """
         bodies = self._segment_bodies
         extras = [f", {segment.backward_kwargs}" if segment.backward_kwargs else "" for _, segment in self._segments]
@@ -594,7 +594,9 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
 
         What a flow stores is bound in the enclosing step too, next to the names the step binds for
         itself: an output named like one of them would return the learning rates as a criterion, and
-        one named like a model would hand the optimizer something other than the module it owns.
+        one named like a model would hand the optimizer something other than the module it owns. A
+        stored `kwargs` would replace the batch entries no input declares, and be passed on to a later
+        flow beside them as a second parameter of that name.
         """
         shadows = [f"ema_{name}" for name in self.ema]
         for unit in self.flow:
@@ -627,17 +629,18 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
             if name in reserved:
                 raise SpecError(
                     f'Name "{name}" is reserved by the generated Flax learner, so it cannot name a model, an '
-                    "optimizer or an input: the learner takes each of them as a parameter of its steps and keeps "
-                    "its models and optimizers under attributes of its own and its flow layers under names the "
-                    "steps read. Rename it."
+                    "optimizer or an input: the learner takes each of them as a parameter of its steps, beside the "
+                    "batch entries no input declares (**kwargs), and keeps its models and optimizers under "
+                    "attributes of its own and its flow layers under names the steps read. Rename it."
                 )
         stored = unique([n for flow in (self.flow, self.inference_flow) for u in flow for n in _stores(u)])
         for name in [*stored, *self.outputs]:
-            if name in {*state, *shadows, *self._step_locals, *self.layers}:
+            if name in {*state, *shadows, *self._step_locals, *self.layers, "kwargs"}:
                 raise SpecError(
                     f'A FLOW of the learner stores "{name}", which the generated training step already binds for '
-                    "a model, an average of one, an optimizer, a flow layer or a value of its own: the store would "
-                    "overwrite it before the step reads it. Rename the output."
+                    "a model, an average of one, an optimizer, a flow layer, the batch entries no input declares "
+                    "(**kwargs) or a value of its own: the store would overwrite it before the step reads it. "
+                    "Rename the output."
                 )
 
     def _get_learner_script(self, initialized_layers: dict[str, str]) -> str:
@@ -737,7 +740,7 @@ class {self.classname}:
     `outputs` names the criteria the steps return, and `inference_step` runs against inference views
     of the models, which share their arrays with the trained ones. A batch entry no input declares
     reaches the flows as `kwargs`, where a FLOW reads it with `kwargs.get`; the keywords given at
-    construction are `**__kwargs__`, which no flow can read.{scaling}
+    construction are `**__kwargs__`, a name no flow reads by accident.{scaling}
     \"\"\"
 
     OPTIMIZER_HASHES: dict[str, str] = {{{hashes}}}

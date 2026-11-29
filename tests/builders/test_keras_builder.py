@@ -736,3 +736,51 @@ def test_keras_learner_rejects_a_layer_or_input_named_like_an_init_local(name: s
 
     with pytest.raises(SpecError, match=f'Name "{name}" is reserved by the generated Keras learner'):
         _ = KerasLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts
+
+
+def _reading(raw: dict[str, Any], expression: str) -> dict[str, Any]:
+    """Make the flows of the linear fixture evaluate *expression* before the model runs."""
+    for flow in ("FLOW", "INFERENCE_FLOW"):
+        raw["LEARNERS"][0][flow].insert(0, [expression, "optional", None])
+    return raw
+
+
+def test_keras_learner_names_its_construction_keywords_where_no_flow_reads_them_by_accident() -> None:
+    """The flows are closures of `__init__`, so a flow reading `kwargs` must not find the keywords it was built with.
+
+    A flow function declares its own `**kwargs`, which shadows whatever `__init__` binds, so no
+    generated-code run can tell the two names apart: only the emitted header pins the rename.
+    """
+    assert "    def __init__(self, model, **__kwargs__):" in _learner_script(LEARNER_YAML)
+    assert "    def __init__(self, a, b, c, **__kwargs__):" in _learner_script(SEGMENTS_YAML)
+
+
+def test_keras_learner_hands_the_step_the_batch_it_always_did_when_no_flow_reads_kwargs() -> None:
+    """An entry nothing reads must never reach the backend's step, which traces and shards every argument.
+
+    A string entry already broke a jax-compiled step once it travelled, and a scalar one is refused by a
+    mirrored strategy's batch sharding: a learner that reads no `kwargs` keeps the call it had.
+    """
+    script = _learner_script(LEARNER_YAML)
+    assert "res = self._training_step(x=x, y=y)" in script
+    assert "return self._inference_step(x=x, y=y)" in script
+
+
+def test_keras_learner_hands_the_step_the_entries_a_flow_names_and_no_others() -> None:
+    """`kwargs.get("name")` and `kwargs["name"]` name an entry, in the training and the inference flow alike."""
+    raw = _reading(load_any(LEARNER_YAML), "eval: kwargs.get('scale', 1.0)")
+    raw["LEARNERS"][0]["INFERENCE_FLOW"].insert(0, ["eval: kwargs['bias']", "shift", None])
+    script = KerasLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts[-1]
+    assert "**{k: v for k, v in kwargs.items() if k in ('scale', 'bias')}" in script
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["eval: dict(kwargs)", "eval: kwargs.get(name_variable)", "eval: len(kwargs)"],
+    ids=["whole", "dynamic-name", "other-use"],
+)
+def test_keras_learner_rejects_a_flow_using_kwargs_other_than_by_literal_name(expression: str) -> None:
+    """Any other use of `kwargs` could need every entry, and every entry cannot be handed to the step."""
+    raw = _reading(load_any(LEARNER_YAML), expression)
+    with pytest.raises(SpecError, match='reads "kwargs" other than as kwargs.get'):
+        _ = KerasLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts

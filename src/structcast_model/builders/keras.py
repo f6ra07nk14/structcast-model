@@ -454,11 +454,47 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
 
         Keyword-only because every caller of a flow -- the adapters, the distributed strategy --
         passes the batch by name, and a positional batch would silently take the entries in
-        declaration order. The batch entries no input declares arrive as `**kwargs`, where a FLOW reads
-        them with `kwargs.get`; without the parameter a flow reading `kwargs` would close over the
-        construction keywords of `__init__` instead.
+        declaration order. The batch entries a FLOW reads off `kwargs` arrive as `**kwargs`; a flow is a
+        sibling function of `__init__`, so without the parameter one reading `kwargs` would find no
+        such name at all.
         """
         return f"*, {self._forward_inputs}, **kwargs" if self.inputs else "**kwargs"
+
+    @cached_property
+    def _kwargs_reads(self) -> list[str]:
+        """The batch entries the flows read as `kwargs.get("name")` or `kwargs["name"]`, in the order met.
+
+        Only these are handed to the backend's step: every argument of a compiled step is traced, and
+        under `MirroredStrategy` sharded like the batch, so an entry nothing reads -- a file name, a
+        scalar -- would fail a step that never needed it. A flow naming no entry hands the step exactly
+        the batch it always did. A `kwargs` used any other way cannot be told apart from one that needs
+        every entry, so it is rejected rather than guessed at.
+        """
+        units = [unit for units, _ in self._segments for unit in units] + self.inference_flow
+        names: list[str] = []
+        for inputs, output, layer in units:
+            statement = ast.parse(self._flow_step(inputs, output, layer, training=False).strip())
+            named: set[int] = set()
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                    holder, key = node.func.value, node.args[0] if node.args else None
+                elif isinstance(node, ast.Subscript):
+                    holder, key = node.value, node.slice
+                else:
+                    continue
+                if isinstance(holder, ast.Name) and holder.id == "kwargs":
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        names.append(key.value)
+                        named.add(id(holder))
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name) and node.id == "kwargs" and id(node) not in named:
+                    raise SpecError(
+                        'A Keras FLOW reads "kwargs" other than as kwargs.get("name") or kwargs["name"] with a '
+                        "literal name. The learner hands the compiled step only the entries a flow names, "
+                        "because every argument of the step is traced and, under a mirrored strategy, sharded "
+                        "like the batch; name the entry, or declare it as an input."
+                    )
+        return unique(names)
 
     def _flow_step(self, inputs: str, output: str, layer: str | None, *, training: bool) -> str:
         """Emit one flow step, running a model in the mode this flow needs it in.
@@ -539,7 +575,9 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
         sep3 = "\n" + indent * 3
         inputs = self._forward_inputs
         inputs += ", " if inputs else ""
-        named = ", ".join([*(f"{name}={name}" for name in self.inputs), "**kwargs"])
+        reads = self._kwargs_reads
+        forwarded = [f"**{{k: v for k, v in kwargs.items() if k in {tuple(reads)!r}}}"] if reads else []
+        named = ", ".join([*(f"{name}={name}" for name in self.inputs), *forwarded])
         every_model = ", ".join(self.models)
         attributes = [f"self._segment_{segment.optimizer}" for _, segment in self._segments]
         listed = f"[{', '.join(attributes)}]"
@@ -633,9 +671,9 @@ class {self.classname}:
 
     The batch travels by name: the flows and the steps below take one keyword argument per input, so
     whoever rebinds a step -- the distributed strategy replicating it across devices, above all --
-    hands the batch on as keyword arguments too. A batch entry no input declares travels as `**kwargs`,
-    where a FLOW reads it with `kwargs.get`; the keywords given at construction are `**__kwargs__`,
-    which no flow can read.
+    hands the batch on as keyword arguments too. A batch entry no input declares and a FLOW reads by name,
+    `kwargs.get("name")`, travels with it as `**kwargs`; the steps hand the compiled step those entries
+    and no others. The keywords given at construction are `**__kwargs__`, a name no flow reads by accident.
 
     The `keras.mixed_precision` global policy is deliberately not set here: it has to be in place
     before the models are built, which happens before this learner exists, so the training CLI sets

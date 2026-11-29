@@ -944,8 +944,11 @@ def test_flax_learner_rejects_a_model_named_like_the_view_of_another() -> None:
         # then break when the template turns `MIXED_PRECISION` on.
         lambda raw: raw["LEARNERS"][0]["FLOW"].insert(0, ["eval: 1.0", "_loss_scale", None]),
         lambda raw: raw["LEARNERS"][0]["FLOW"].insert(0, ["eval: 1.0", "mse", None]),
+        # `kwargs` is the batch entries no input declares, a parameter of every training flow: a segment
+        # storing it would hand a later one a second parameter of that name, which is not importable.
+        lambda raw: raw["LEARNERS"][0]["FLOW"].insert(0, ["eval: 1.0", "kwargs", None]),
     ],
-    ids=["learning-rates", "gradients", "model", "loss-scale", "flow-layer"],
+    ids=["learning-rates", "gradients", "model", "loss-scale", "flow-layer", "kwargs"],
 )
 def test_flax_learner_rejects_a_flow_output_the_step_already_binds(mutate: Callable[[dict[str, Any]], Any]) -> None:
     """The step binds the flow results next to the names it computes itself, so the two may not meet.

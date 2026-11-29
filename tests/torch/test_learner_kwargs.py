@@ -114,7 +114,7 @@ def test_compiled_flows_take_the_kwargs_with_and_without_them(tmp_path: Path) ->
     """
     eager, compiled = _learner(tmp_path, "eager"), _learner(tmp_path, "compiled")
     for name in compiled.flow_functions:
-        setattr(compiled, name, torch.compile(compiled.flow_functions[name], fullgraph=True, backend="eager"))
+        setattr(compiled, name, torch.compile(compiled.flow_functions[name], fullgraph=True, backend="aot_eager"))
     carried = {**BATCH, "carry": CARRY, "scale": SCALE}
     assert float(compiled.training_step(**carried)["loss"]) == pytest.approx(_loss(eager.model, CARRY, 2.0))
     eager.training_step(**carried)

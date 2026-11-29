@@ -429,7 +429,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         `kwargs` is the batch entries no input declares: the steps and every flow function take them as
         `**kwargs`, so an input of that name would be a duplicate parameter, and a flow storing one
         would hide them from the FLOW code after it. The construction keywords are named `__kwargs__`,
-        which no flow can read.
+        a name no flow reads by accident.
         """
         reserved = {
             "self",
@@ -495,7 +495,7 @@ class {self.classname}:
     names the criteria the steps return, and `models`, `optimizers`, `optimizer_models`, `grad_scalers`,
     `learning_rates`, `weight_decays` and `param_group_names` expose what a trainer reads off the learner.
     A batch entry no input declares reaches the flow functions as `**kwargs`, where a FLOW reads it with
-    `kwargs.get`; the keywords given at construction are `**__kwargs__`, which no flow can read.
+    `kwargs.get`; the keywords given at construction are `**__kwargs__`, a name no flow reads by accident.
     \"\"\"
 
     def __init__(self, {self._learner_models}, **__kwargs__):
