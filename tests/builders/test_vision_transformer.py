@@ -339,8 +339,8 @@ def test_the_showcase_pair_runs_all_four_features_in_one_training_step(
         gates.append(learner.has_updated)
         averages.append(learner.ema_model.module.head.weight.detach().clone())
 
-    assert gates == [True, False, True, False]  # the short first window torch has always had
-    assert [not torch.equal(a, b) for a, b in zip(averages, averages[1:], strict=False)] == [False, True, False]
+    assert gates == [False, True, False, True]  # a window of two closes on its second call
+    assert [not torch.equal(a, b) for a, b in zip(averages, averages[1:], strict=False)] == [True, False, True]
     assert list(learner.models) == ["model", "ema_model"]
     assert torch.isfinite(learner.inference_step(image=image, label=label)["ce_loss"])
 
