@@ -1,3 +1,22 @@
+## [6.2.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.1.0...v6.2.0) (2026-11-29)
+
+
+### 📔 Docs
+
+* **torch:** describe the accumulation window as closing on the k-th call ([e45aa34](https://github.com/f6ra07nk14/structcast-model/commit/e45aa34b075d700deacbc575963ff4c1f94f7dd0))
+
+
+### 💎 Features
+
+* **builders:** hand the batch entries no input declares to every flow function ([342edd9](https://github.com/f6ra07nk14/structcast-model/commit/342edd9d12918522a54eaf5576d4d73fc087f948))
+
+
+### 🔧 Fixes
+
+* **builders:** ask the keras training and inference steps for their own kwargs reads ([9959065](https://github.com/f6ra07nk14/structcast-model/commit/995906529db82b905b80d79b979ea310153ea152))
+* **builders:** hand a keras step only the entries a flow reads, reject a stored kwargs in flax ([d3979ee](https://github.com/f6ra07nk14/structcast-model/commit/d3979ee6f96aabf8c5629bcebf70b8ab62066c38))
+* **torch:** apply the accumulated update on the Nth micro-batch, not the one before ([f451739](https://github.com/f6ra07nk14/structcast-model/commit/f451739069e677a7c70154724210e8093e61fefe))
+
 ## [6.1.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.0.1...v6.1.0) (2026-11-29)
 
 
