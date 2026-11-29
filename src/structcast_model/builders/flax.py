@@ -491,8 +491,9 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
 
         The batch entries no input declares reach every flow as the dict `kwargs`, the step's own. It is
         a plain parameter and not `**kwargs` because `flax.nnx.value_and_grad` cannot resolve the
-        keywords of a call to a variadic parameter. A flow is a sibling function of `__init__`, so
-        without the parameter one reading `kwargs` would find no such name at all.
+        keywords of a call to a variadic parameter. A flow is a function defined inside `__init__`, which
+        binds only `__kwargs__`, so without the parameter a flow reading `kwargs` would find no such
+        name at all.
         """
         bodies = self._segment_bodies
         extras = [f", {segment.backward_kwargs}" if segment.backward_kwargs else "" for _, segment in self._segments]

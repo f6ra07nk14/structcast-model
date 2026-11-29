@@ -39,9 +39,24 @@ def _raw() -> dict[str, Any]:
     return raw
 
 
-def _learner(tmp_path: Path, name: str = "learner", **construction: Any) -> Any:
+def _evaluation_only_raw() -> dict[str, Any]:
+    """The linear learner whose INFERENCE_FLOW alone scales the loss, by a `temp` it reads off `kwargs`."""
+    raw = load_any(LEARNER_YAML)
+    segment = raw["LEARNERS"][0]
+    temp = ["eval: kwargs.get('temp', 1.0)", "temp", None]
+    segment["INFERENCE_FLOW"] = [
+        temp,
+        *segment["INFERENCE_FLOW"][:-1],
+        ["eval: keras.ops.mean(errors) * temp", "loss", None],
+    ]
+    return raw
+
+
+def _learner(tmp_path: Path, name: str = "learner", raw: dict[str, Any] | None = None, **construction: Any) -> Any:
     """Generate the learner and build it over a seeded, built one-layer model."""
-    KerasLearnerBuilder(raw=_raw(), current_path=str(LEARNER_YAML))()(path := tmp_path / f"{name}.py")
+    KerasLearnerBuilder(raw=_raw() if raw is None else raw, current_path=str(LEARNER_YAML))()(
+        path := tmp_path / f"{name}.py"
+    )
     spec = spec_from_file_location(f"generated_{name}", path)
     assert spec is not None
     assert spec.loader is not None
@@ -132,3 +147,23 @@ def test_an_entry_no_flow_reads_never_reaches_the_step(
     )
     expected = _loss(learner.model, 2.0)  # before the step: the step updates the weights it reads
     assert float(learner.training_step(**BATCH, **unread, scale=2.0)["loss"]) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_an_entry_only_evaluation_reads_is_not_the_training_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compiled: bool
+) -> None:
+    """The training step is handed the entries the training flows read, the inference step those of its flow.
+
+    One batch can serve both, so an entry read only by the inference flow must not be traced -- or sharded
+    -- by the training step: with the two steps asked the union, a string `temp` reaches the training step
+    and a jax-compiled one refuses it. The inference flow still gets its own.
+    """
+    if compiled and keras.backend.backend() == "torch":
+        pytest.skip("The torch backend builds no compiled step.")
+    if compiled:
+        monkeypatch.setattr(select_backend_adapter(), "compile_kw", {})
+    learner = _learner(tmp_path, raw=_evaluation_only_raw())
+    plain = _loss(learner.model)
+    assert float(learner.inference_step(**BATCH, temp=2.0)["loss"]) == pytest.approx(_loss(learner.model, 2.0))
+    assert float(learner.training_step(**BATCH, temp="a.png")["loss"]) == pytest.approx(plain)

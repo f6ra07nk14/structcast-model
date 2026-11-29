@@ -34,24 +34,32 @@ models the CLI builds being `keras.Model(inputs, outputs)` graphs that take thei
 ignore an extra keyword (measured: no change in the output). Written in the FLOW, the same forwarding
 is visible in the template and changes nothing for a learner that does not use it.
 
-**Keras hands the compiled step only the entries a flow reads.** The steps of the other two already
+**Keras hands each step only the entries its own flows read.** The steps of the other two already
 passed every undeclared entry on to the compiled step; keras never did, and the adapters trace every
 argument of its step (`jax.jit`, `tf.function`) and a mirrored strategy shards each of them like the
 batch. Forwarding everything made a string entry no flow reads crash a jax-compiled step that ran on
 6.1.0 (measured), and a scalar or `None` one would be refused by the shard. The keras builder therefore
-collects the names a flow reads as `kwargs.get("name")` or `kwargs["name"]` and has the steps hand over
-exactly those; a learner whose flows read none keeps the call it had, byte for byte, and any other use
-of `kwargs` (`dict(kwargs)`, a computed name) is a `SpecError`, since it could need every entry. An
-entry a flow reads must be an array under the compiled step, with a leading batch dimension under a
-mirrored strategy. On keras the entries serve the flows' own reads — a loss weight, say — and not the
-model.
+collects the names a flow reads as `kwargs.get("name")`, `kwargs["name"]`, `"name" in kwargs` or
+`"name" not in kwargs`, once for the training segments and once for the inference flow, and has each
+step hand over exactly its own: an entry only evaluation reads is not the training step's to trace. A
+learner whose flows read none keeps the call it had, byte for byte, and any other use of `kwargs`
+(`dict(kwargs)`, a computed name) is a `SpecError`, since it could need every entry. Where the step is
+sharded, an entry a flow reads must be an array with a leading batch dimension (a mirrored strategy);
+a single-device `jax.jit` traces a Python float without complaint. JAX under a `keras.distribution`
+(the `dp`, `fsdp` and `tp` presets) wraps the public step and shards the whole batch before the filter
+can run, as it did on 6.1.0, so there every entry must be such an array; moving the filter ahead of that wrapper would need the learner to publish the
+names it reads, which this change does not add. On keras the entries serve the flows' own reads — a
+loss weight, say — and not the model.
 
 **Compilation depends on what the framework compiles.** A torch flow function is compiled by itself
 (`torch.compile(fullgraph=True)`; measured on eager, aot_eager and inductor): one taking `**kwargs`
 it never reads compiles to one graph whatever keys the step brings, and one reading an entry is guarded
-on it — a distinct key set, `None` against a tensor and a distinct Python float each compile once. A
-flax step and a keras-jax step are compiled whole, so any change of key set retraces them, read or
-not (measured with `nnx.jit`), a Python float is traced and costs nothing, and an entry that is not an
-array is refused by `jax.jit`, as it already was on flax. `tf.function` retraces for each distinct
-Python value of any argument. The tests run each framework's compiled step with the entry, without it,
-and set to `None` where the framework takes it.
+on it — a distinct key set and `None` against a tensor each compile once, and a changed Python float
+may recompile (once per value on the torch versions that specialize floats). A
+flax step is compiled whole and handed every entry, so any change of key set retraces it, read or not
+(measured with `nnx.jit`), a Python float is traced and costs nothing, and an entry that is not an
+array is refused by `jax.jit`, as it already was. A single-device keras step, once `--compile` asks for it on jax or tensorflow, is compiled whole too but
+sees only the entries its flows name, so only their key set and types retrace it; `tf.function`
+retraces for each distinct Python value of any argument. The tests run each framework's compiled step
+with the entry, without it, and set to `None` where the framework takes it; on keras they skip the
+compiled variants on the torch backend, which builds no compiled step.

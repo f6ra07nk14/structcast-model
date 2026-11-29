@@ -766,12 +766,24 @@ def test_keras_learner_hands_the_step_the_batch_it_always_did_when_no_flow_reads
     assert "return self._inference_step(x=x, y=y)" in script
 
 
-def test_keras_learner_hands_the_step_the_entries_a_flow_names_and_no_others() -> None:
-    """`kwargs.get("name")` and `kwargs["name"]` name an entry, in the training and the inference flow alike."""
+def test_keras_learner_hands_each_step_the_entries_its_own_flows_name() -> None:
+    """`kwargs.get("n")`, `kwargs["n"]`, `"n" in kwargs` and `"n" not in kwargs` name an entry.
+
+    The training step is asked about the training segments and the inference step about the inference
+    flow, so an entry only evaluation reads is not the training step's to trace or shard.
+    """
     raw = _reading(load_any(LEARNER_YAML), "eval: kwargs.get('scale', 1.0)")
+    raw["LEARNERS"][0]["FLOW"].insert(0, ["eval: 2.0 if 'gain' in kwargs else 1.0", "gain", None])
     raw["LEARNERS"][0]["INFERENCE_FLOW"].insert(0, ["eval: kwargs['bias']", "shift", None])
+    raw["LEARNERS"][0]["INFERENCE_FLOW"].insert(0, ["eval: 0.0 if 'drop' not in kwargs else 1.0", "keep", None])
     script = KerasLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts[-1]
-    assert "**{k: v for k, v in kwargs.items() if k in ('scale', 'bias')}" in script
+    assert (
+        "res = self._training_step(x=x, y=y, **{k: v for k, v in kwargs.items() if k in ('gain', 'scale')})" in script
+    )
+    assert (
+        "return self._inference_step(x=x, y=y, **{k: v for k, v in kwargs.items() if k in ('drop', 'bias', 'scale')})"
+        in script
+    )
 
 
 @pytest.mark.parametrize(

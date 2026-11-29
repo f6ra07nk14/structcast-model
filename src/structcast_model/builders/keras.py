@@ -454,23 +454,23 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
 
         Keyword-only because every caller of a flow -- the adapters, the distributed strategy --
         passes the batch by name, and a positional batch would silently take the entries in
-        declaration order. The batch entries a FLOW reads off `kwargs` arrive as `**kwargs`; a flow is a
-        sibling function of `__init__`, so without the parameter one reading `kwargs` would find no
-        such name at all.
+        declaration order. The batch entries a FLOW reads off `kwargs` arrive as `**kwargs`: a flow is a
+        function defined inside `__init__`, which binds only `__kwargs__`, so without the parameter a
+        flow reading `kwargs` would find no such name at all.
         """
         return f"*, {self._forward_inputs}, **kwargs" if self.inputs else "**kwargs"
 
-    @cached_property
-    def _kwargs_reads(self) -> list[str]:
-        """The batch entries the flows read as `kwargs.get("name")` or `kwargs["name"]`, in the order met.
+    def _kwargs_reads(self, units: list[tuple[str, str, str | None]]) -> list[str]:
+        """The batch entries *units* read as `kwargs.get("n")`, `kwargs["n"]`, `"n" in kwargs` or `"n" not in kwargs`.
 
         Only these are handed to the backend's step: every argument of a compiled step is traced, and
         under `MirroredStrategy` sharded like the batch, so an entry nothing reads -- a file name, a
         scalar -- would fail a step that never needed it. A flow naming no entry hands the step exactly
         the batch it always did. A `kwargs` used any other way cannot be told apart from one that needs
-        every entry, so it is rejected rather than guessed at.
+        every entry, so it is rejected rather than guessed at. The two steps are asked separately, with
+        the training segments and the inference flow: an entry only evaluation reads is not the
+        training step's to trace or shard.
         """
-        units = [unit for units, _ in self._segments for unit in units] + self.inference_flow
         names: list[str] = []
         for inputs, output, layer in units:
             statement = ast.parse(self._flow_step(inputs, output, layer, training=False).strip())
@@ -480,6 +480,12 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
                     holder, key = node.func.value, node.args[0] if node.args else None
                 elif isinstance(node, ast.Subscript):
                     holder, key = node.value, node.slice
+                elif (
+                    isinstance(node, ast.Compare)
+                    and len(node.ops) == 1
+                    and isinstance(node.ops[0], (ast.In, ast.NotIn))
+                ):
+                    holder, key = node.comparators[0], node.left
                 else:
                     continue
                 if isinstance(holder, ast.Name) and holder.id == "kwargs":
@@ -489,12 +495,18 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
             for node in ast.walk(statement):
                 if isinstance(node, ast.Name) and node.id == "kwargs" and id(node) not in named:
                     raise SpecError(
-                        'A Keras FLOW reads "kwargs" other than as kwargs.get("name") or kwargs["name"] with a '
-                        "literal name. The learner hands the compiled step only the entries a flow names, "
-                        "because every argument of the step is traced and, under a mirrored strategy, sharded "
-                        "like the batch; name the entry, or declare it as an input."
+                        'A Keras FLOW reads "kwargs" other than as kwargs.get("name"), kwargs["name"], "name" in '
+                        'kwargs or "name" not in kwargs with a literal name. The learner hands the compiled step '
+                        "only the entries a flow names, because every argument of the step is traced and, under a "
+                        "mirrored strategy, sharded like the batch; name the entry, or declare it as an input."
                     )
         return unique(names)
+
+    def _step_arguments(self, units: list[tuple[str, str, str | None]]) -> str:
+        """The arguments of one step call: the batch by name, then the entries *units* read off `kwargs`."""
+        reads = self._kwargs_reads(units)
+        forwarded = [f"**{{k: v for k, v in kwargs.items() if k in {tuple(reads)!r}}}"] if reads else []
+        return ", ".join([*(f"{name}={name}" for name in self.inputs), *forwarded])
 
     def _flow_step(self, inputs: str, output: str, layer: str | None, *, training: bool) -> str:
         """Emit one flow step, running a model in the mode this flow needs it in.
@@ -575,9 +587,8 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
         sep3 = "\n" + indent * 3
         inputs = self._forward_inputs
         inputs += ", " if inputs else ""
-        reads = self._kwargs_reads
-        forwarded = [f"**{{k: v for k, v in kwargs.items() if k in {tuple(reads)!r}}}"] if reads else []
-        named = ", ".join([*(f"{name}={name}" for name in self.inputs), *forwarded])
+        trained = self._step_arguments([unit for units, _ in self._segments for unit in units])
+        evaluated = self._step_arguments(self.inference_flow)
         every_model = ", ".join(self.models)
         attributes = [f"self._segment_{segment.optimizer}" for _, segment in self._segments]
         listed = f"[{', '.join(attributes)}]"
@@ -632,7 +643,7 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
             f"int(keras.ops.convert_to_numpy({sep3}getattr({attributes[0]}.optimizer, "
             f'"inner_optimizer", {attributes[0]}.optimizer).iterations{sep2}))'
         )
-        inference = [f"return self._inference_step({named})"]
+        inference = [f"return self._inference_step({evaluated})"]
         ema_doc = ""
         if uses_ema:
             inference = [
@@ -642,7 +653,7 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
                 "# raises from leaving the average in the model.",
                 "structcast_model.keras.swap_ema_weights(self._ema_optimizers)",
                 "try:",
-                f"{indent}return self._inference_step({named})",
+                f"{indent}return self._inference_step({evaluated})",
                 "finally:",
                 f"{indent}structcast_model.keras.swap_ema_weights(self._ema_optimizers)",
             ]
@@ -708,7 +719,7 @@ class {self.classname}:
 
     def training_step(self, {inputs}**kwargs):
         self._steps += 1
-        res = self._training_step({named})
+        res = self._training_step({trained})
         # A genuine post-step read: the adapter has assigned the optimizer variables back by now, so
         # under a float16 loss-scale skip the frozen counter truthfully reports no update. The
         # public `iterations` already counts completed windows, accumulated or not. It is a host
