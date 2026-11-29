@@ -702,6 +702,7 @@ Key methods:
 - `evaluate(dataset)` — runs one validation pass, returns the final step logs
 - `fit(epochs, start_epoch=1, validation_frequency=1)` — runs the full loop over the data provider's datasets and returns the complete history dict
 - `update_models(inputs)` — performs one training step, returning its `criteria`; whether the step landed an Update is read from `learner.has_updated` by `train()`, and gradient synchronization is gated inside the generated training step, not here
+- `evaluate_models(inputs)` — performs one validation step, returning its `criteria`; `evaluate()` calls it once per batch, as `train()` calls `update_models`, so a subclass overrides it to change how a validation batch runs. The default is `learner.inference_step(**inputs)`
 - `sync()` — optional synchronization hook, no-op by default (overridden in `TorchTrainer`)
 
 ```python

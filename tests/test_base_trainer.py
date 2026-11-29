@@ -567,6 +567,35 @@ def test_evaluate_with_callable_dataset() -> None:
     assert "val_loss" in logs
 
 
+def test_evaluate_models_forwards_the_batch_to_inference_step_by_default() -> None:
+    """The default hook is the learner's inference step, called with the batch unpacked as keyword inputs."""
+
+    class _Recording(_FakeLearner):
+        seen: dict[str, Any]
+
+        def inference_step(self, **inputs: Any) -> dict[str, Any]:
+            self.seen = inputs
+            return super().inference_step(**inputs)
+
+    learner = _Recording(inference_loss=0.7)
+    assert _make_trainer(learner=learner).evaluate_models({"x": 1, "y": 2}) == {"loss": 0.7}
+    assert learner.seen == {"x": 1, "y": 2}
+
+
+def test_evaluate_runs_the_overridden_evaluate_models() -> None:
+    """A trainer subclass changes how a validation batch runs by overriding evaluate_models alone."""
+
+    class _TwoStepTrainer(BaseTrainer):
+        def evaluate_models(self, __inputs__: Mapping[str, Any]) -> dict[str, Any]:
+            first = self.learner.inference_step(**__inputs__)["loss"]
+            return {"loss": first + __inputs__["x"]}
+
+    trainer = _TwoStepTrainer(
+        learner=_FakeLearner(inference_loss=0.5), tracker=_tracker, data=SimpleDataProvider(training_dataset=[])
+    )
+    assert trainer.evaluate([{"x": 1}, {"x": 2}])["val_loss"] == 2.5
+
+
 # ---------------------------------------------------------------------------
 # BaseTrainer.fit
 # ---------------------------------------------------------------------------
