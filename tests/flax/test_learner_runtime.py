@@ -489,7 +489,7 @@ def test_a_generated_accumulating_learner_updates_twice_over_six_trainer_steps(t
     after each step (`docs/adr/0018`), so the event may only fire on the step the weights actually
     move -- which this test pins by asserting events and movement on the same steps. Six steps at
     three is the smallest run that closes two windows. The cadence follows the native mechanism,
-    not the torch learners' historically short first window (`docs/adr/0017`).
+    the window closes on the k-th call, as it does on torch (`docs/adr/0017`).
     """
     model = _model_type(tmp_path)(rngs=nnx.Rngs(0))
     learner = _learner_type(tmp_path, parameters={"DEFAULT": {"accumulate_gradients": 3}})(model)

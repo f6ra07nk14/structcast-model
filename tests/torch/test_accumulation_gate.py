@@ -146,18 +146,22 @@ def test_a_resume_through_restore_counters_keeps_the_phase_of_the_window(
     """A learner restored at any step goes on closing its window on the call that makes `steps` a multiple of `N`.
 
     The gate reads only the restored `steps`, so a checkpoint taken mid-window resumes mid-window: the
-    apply, the EMA update and the sync flag land where the uninterrupted run would have put them.
+    apply, `zero_grad`, the sync flag and the EMA update (counted from the restore, as the average itself
+    is not restored) land where the uninterrupted run would have put them.
     """
     batches = _batches(window)
     for restored in range(2 * window):
         (directory := tmp_path / f"restored-{restored}").mkdir()
         gate = _Gate(directory, window, monkeypatch)
         gate.learner.restore_counters(restored, restored // window)
+        averaged = 0
         for call, batch in enumerate(batches, start=1):
             total = restored + call
             applied = total % window == 0
             result = gate.call(batch)
+            averaged += int(applied)
             assert (result["applied"], result["steps"], result["updates"]) == (applied, total, total // window)
+            assert result["ema_updates"] == averaged
             assert (result["optimizer_steps"], result["zero_grads"], result["armed"]) == (
                 int(applied),
                 int(applied),
