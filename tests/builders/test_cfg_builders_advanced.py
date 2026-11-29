@@ -268,15 +268,15 @@ def test_learner_accumulate_gradients_stored() -> None:
 def test_learner_accumulate_gradients_script_patterns() -> None:
     """Script scales only the backward pass, keeps the need_update guard, and counts on the learner.
 
-    Incrementing `_steps` before the `(self._steps + 1) % 4` gate keeps the historical 1-based
-    cadence: the first window is one step short, so the applies land at steps 3, 7, 11.
+    `_steps` is incremented before the gate reads it, so `self._steps % 4` is true on the 4th call of
+    every window: the applies land at steps 4, 8, 12, each over exactly four micro-batches.
     """
     params = {"DEFAULT": {"accumulate_gradients": 4}}
     script = TorchLearnerBuilder.from_path(LEARNER_YAML)(parameters=params).scripts[0]
     assert "(ce_loss / 4).backward()" in script
     assert "if __need_update__:" in script
-    assert "__need_update__ = (self._steps + 1) % 4 == 0" in script
-    assert script.index("self._steps += 1") < script.index("__need_update__ = (self._steps + 1) % 4 == 0")
+    assert "__need_update__ = self._steps % 4 == 0" in script
+    assert script.index("self._steps += 1") < script.index("__need_update__ = self._steps % 4 == 0")
     assert "self._updates += 1" in script
     assert "self._has_updated = __need_update__" in script
     # The intent-vs-detection note belongs where a reader of the generated learner meets the flag.
@@ -479,7 +479,7 @@ def test_learner_full_combo_accumulate_clip_mp() -> None:
     assert "optimizer_grad_scaler.unscale_(optimizer)" in script
     assert "dispatch_clip_grad" in script
     assert "if __need_update__:" in script
-    assert "__need_update__ = (self._steps + 1) % 4 == 0" in script
+    assert "__need_update__ = self._steps % 4 == 0" in script
 
 
 # ---------------------------------------------------------------------------

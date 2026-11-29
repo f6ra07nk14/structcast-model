@@ -906,10 +906,10 @@ class _StateLogger(NullLogger):
 def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_path: pathlib.Path) -> None:
     """Resuming must seed the generated learner's counters so the accumulation cadence continues.
 
-    With `ACCUMULATE_GRADIENTS: 3` the gate lands the updates on steps 2, 5, 8, ...: after four
-    steps the counts read (4, 1) and the next window closes on step 5. A resume that restored the
-    weights but left the counters at zero would read (0, 0) and hold the next apply back for two
-    extra steps -- the saved-but-never-restored hole `docs/adr/0018` closes.
+    With `ACCUMULATE_GRADIENTS: 3` the gate lands the updates on steps 3, 6, 9, ...: after four
+    steps the counts read (4, 1) and the next window closes on step 6. A resume that restored the
+    weights but left the counters at zero would read (0, 0) and apply on the third step after it,
+    three steps late -- the saved-but-never-restored hole `docs/adr/0018` closes.
     """
     generated = tmp_path / "generated"
     TorchBuilder.from_path(LINEAR_CFG)()(generated / "model.py")
@@ -953,7 +953,9 @@ def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_pa
     assert epoch == 2
     assert (resumed.steps, resumed.updates) == (4, 1)
     resumed.training_step(**batch)
-    assert (resumed.steps, resumed.updates, resumed.has_updated) == (5, 2, True)
+    assert (resumed.steps, resumed.updates, resumed.has_updated) == (5, 1, False)
+    resumed.training_step(**batch)
+    assert (resumed.steps, resumed.updates, resumed.has_updated) == (6, 2, True)
 
 
 def test_train_ci_mode_with_learner_outputs_fallback(tmp_path: pathlib.Path) -> None:

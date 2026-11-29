@@ -77,7 +77,7 @@ def _weight(learner: Any, name: str = "ema_model") -> torch.Tensor:
 
 @pytest.mark.parametrize(
     ("window", "gates"),
-    [(None, [True, True, True, True]), (2, [True, False, True, False])],
+    [(None, [True, True, True, True]), (2, [False, True, False, True])],
     ids=["every-step", "window-of-two"],
 )
 def test_the_average_moves_on_update_steps_and_on_no_other(
@@ -88,7 +88,7 @@ def test_the_average_moves_on_update_steps_and_on_no_other(
     An average blended on every call would advance `1/k` as fast as its decay says on an accumulating
     run -- and against gradients no optimizer has applied yet. That is invisible in the criteria and
     only surfaces as an evaluation curve that never catches up with the training one. The cadence
-    itself is the learner's own gate, which keeps the historically short first torch window.
+    itself is the learner's own gate: the window closes on its `k`-th call, as on flax and keras.
     """
     learner = _learner(tmp_path, _ema_raw(), "cadence", parameters={"DEFAULT": {"accumulate_gradients": window}})
     previous = _weight(learner)
