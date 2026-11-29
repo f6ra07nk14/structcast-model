@@ -236,13 +236,13 @@ def test_keras_learner_emits_one_flow_closure_per_segment() -> None:
     """
     script = _learner_script(SEGMENTS_YAML)
 
-    assert "        def _flow_optimizer_ab(*, x, y):" in script
+    assert "        def _flow_optimizer_ab(*, x, y, **kwargs):" in script
     assert "            out_a = a(x, training=True)" in script
     assert "            return loss_ab, {'loss_ab': loss_ab}" in script
     assert "        self._flow_optimizer_ab = _flow_optimizer_ab" in script
-    assert "        def _flow_optimizer_c(*, x, y):" in script
+    assert "        def _flow_optimizer_c(*, x, y, **kwargs):" in script
     assert "            return loss_c, {'loss_c': loss_c}" in script
-    assert "        def _flow_inference(*, x, y):" in script
+    assert "        def _flow_inference(*, x, y, **kwargs):" in script
     assert "            out_c = c(x, training=False)" in script
     assert "        self._flow_inference = _flow_inference" in script
     assert "batch[" not in script
@@ -647,8 +647,8 @@ def test_every_shipped_keras_learner_template_renders_one_flow_per_segment(
     assert script.startswith("class Learner:")
     assert f"self.inputs = {inputs!r}" in script
     for segment in segments:
-        assert f"def _flow_{segment}(*, {', '.join(inputs)}):" in script
-    assert f"def _flow_inference(*, {', '.join(inputs)}):" in script
+        assert f"def _flow_{segment}(*, {', '.join(inputs)}, **kwargs):" in script
+    assert f"def _flow_inference(*, {', '.join(inputs)}, **kwargs):" in script
 
 
 def test_the_keras_learner_keeps_its_flow_layers_as_locals_of_init() -> None:

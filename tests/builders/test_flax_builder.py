@@ -417,7 +417,8 @@ def test_flax_learner_emits_the_steps_as_functions_over_named_state() -> None:
 
     assert "def _training_step(model, optimizer, *, x, y, **kwargs):" in script
     assert "def _inference_step(model, *, x, y, **kwargs):" in script
-    assert "(_, (loss,)), _grads = flax.nnx.value_and_grad(_flow_optimizer, has_aux=True)(model, x=x, y=y)" in script
+    grad = "(_, (loss,)), _grads = flax.nnx.value_and_grad(_flow_optimizer, has_aux=True)"
+    assert f"{grad}(model, x=x, y=y, kwargs=kwargs)" in script
     assert "lrs = {'optimizer': structcast_model.flax.get_learning_rate(optimizer)}" in script
     assert "return {'loss': loss}, lrs, _has_updated\n" in script
     # The keys are attribute names: a trainer compiles a step by rebinding the attribute it names.
@@ -439,7 +440,7 @@ def test_flax_learner_module_scope_holds_the_imports_and_the_class_alone() -> No
     assert [type(node).__name__ for node in module.body] == ["ClassDef"]
     # The flow layers, the flows and the steps are all built where only the learner can see them.
     assert "mse = squared_error" in script.scripts[-1]
-    assert "def _flow_optimizer_ab(a, b, x, y):" in script.scripts[-1]
+    assert "def _flow_optimizer_ab(a, b, x, y, kwargs):" in script.scripts[-1]
 
 
 def test_flax_learner_comments_describe_behavior_and_cite_no_repository_documents() -> None:
@@ -535,7 +536,7 @@ def test_flax_learner_scales_the_loss_it_differentiates_and_carries_the_scale_th
     script = _learner_script(LEARNER_YAML, {"DEFAULT": {"mixed_precision": {"growth_interval": 100}}})
 
     assert "self.optimizer_dynamic_scale = structcast_model.flax.loss_scale(growth_interval=100)" in script
-    assert "def _flow_optimizer(model, x, y, _loss_scale):" in script
+    assert "def _flow_optimizer(model, x, y, kwargs, _loss_scale):" in script
     assert "return loss * _loss_scale, (loss,)" in script
     assert "def _training_step(model, optimizer, optimizer_dynamic_scale, *, x, y, **kwargs):" in script
     assert "_loss_scale=optimizer_dynamic_scale.scale)" in script
@@ -612,8 +613,9 @@ def test_flax_learner_passes_several_owned_models_as_a_plain_tuple() -> None:
     """
     script = _learner_script(SEGMENTS_YAML)
 
-    assert "def _flow_optimizer_ab(a, b, x, y):" in script
-    assert "flax.nnx.value_and_grad(_flow_optimizer_ab, argnums=(0, 1), has_aux=True)(a, b, x=x, y=y)" in script
+    assert "def _flow_optimizer_ab(a, b, x, y, kwargs):" in script
+    grad = "flax.nnx.value_and_grad(_flow_optimizer_ab, argnums=(0, 1), has_aux=True)"
+    assert f"{grad}(a, b, x=x, y=y, kwargs=kwargs)" in script
     assert "optimizer_ab.update((a, b), _grads)" in script
     assert ")((a, b), wrt=Param)" in script
     assert ")(c, wrt=Param)" in script
@@ -635,8 +637,8 @@ def test_flax_learner_passes_a_model_a_segment_only_reads_as_a_parameter() -> No
 
     script = FlaxLearnerBuilder(raw=raw, current_path=str(SEGMENTS_YAML))().scripts[-1]
 
-    assert "def _flow_optimizer_c(c, a, x, y):" in script
-    assert "flax.nnx.value_and_grad(_flow_optimizer_c, has_aux=True)(c, a, x=x, y=y)" in script
+    assert "def _flow_optimizer_c(c, a, x, y, kwargs):" in script
+    assert "flax.nnx.value_and_grad(_flow_optimizer_c, has_aux=True)(c, a, x=x, y=y, kwargs=kwargs)" in script
 
 
 def test_flax_learner_carries_out_the_values_a_later_update_reads() -> None:
@@ -795,12 +797,12 @@ def test_flax_cycle_gan_learner_cfg_hands_the_generated_images_to_the_discrimina
     """
     script = _learner_script(CFG_DIR / "flax" / "learners" / "CycleGAN.yaml")
 
-    assert "def __init__(self, G_AB, G_BA, D_A, D_B, **kwargs):" in script
+    assert "def __init__(self, G_AB, G_BA, D_A, D_B, **__kwargs__):" in script
     # The generators are the leading parameters of their flow, so their positions are the argnums;
     # the discriminators follow as read-only models.
     assert "flax.nnx.value_and_grad(_flow_optimizer_G, argnums=(0, 1), has_aux=True)(G_AB, G_BA, D_B, D_A," in script
-    assert "_flow_optimizer_D_A, has_aux=True)(D_A, real_A=real_A, fake_A=fake_A)" in script
-    assert "_flow_optimizer_D_B, has_aux=True)(D_B, real_B=real_B, fake_B=fake_B)" in script
+    assert "_flow_optimizer_D_A, has_aux=True)(D_A, real_A=real_A, fake_A=fake_A, kwargs=kwargs)" in script
+    assert "_flow_optimizer_D_B, has_aux=True)(D_B, real_B=real_B, fake_B=fake_B, kwargs=kwargs)" in script
 
 
 def test_flax_learner_keeps_only_the_values_that_leave_the_closure_in_the_aux_tuple() -> None:

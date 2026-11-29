@@ -488,6 +488,11 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
         Both halves are emitted into `__init__`, the flow functions as siblings of the step rather
         than as nested definitions: a flow reads everything it differentiates through its own
         parameters, so nesting it inside the step would only hide which values that is.
+
+        The batch entries no input declares reach every flow as the dict `kwargs`, the step's own. It is
+        a plain parameter and not `**kwargs` because `flax.nnx.value_and_grad` cannot resolve the
+        keywords of a call to a variadic parameter; without the parameter a flow reading `kwargs` would
+        close over the construction keywords of `__init__` instead.
         """
         bodies = self._segment_bodies
         extras = [f", {segment.backward_kwargs}" if segment.backward_kwargs else "" for _, segment in self._segments]
@@ -508,11 +513,11 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
                 )
             returns = f"({', '.join(aux)},)"
             scaled = f"{segment.loss} * _loss_scale" if segment.scale else segment.loss
-            parameters = [*models, *passed, *(["_loss_scale"] if segment.scale else [])]
+            parameters = [*models, *passed, "kwargs", *(["_loss_scale"] if segment.scale else [])]
             definitions.append(f"def _flow_{segment.optimizer}({', '.join(parameters)}):")
             definitions += [f"    {line}" for line in [*body, f"return {scaled}, {returns}"]]
             argnums = f", argnums={tuple(range(len(owned)))}" if len(owned) > 1 else ""
-            values = [f"{name}={name}" for name in passed]
+            values = [*[f"{name}={name}" for name in passed], "kwargs=kwargs"]
             if segment.scale:
                 values.append(f"_loss_scale={segment.scale}.scale")
             arguments = ", ".join([*models, *values])
@@ -730,12 +735,14 @@ class {self.classname}:
     by comparing the first optimizer's applied count across its update -- without a window every
     step applies -- and `updates` accumulates it. `restore_counters` seeds both from a checkpoint.
     `outputs` names the criteria the steps return, and `inference_step` runs against inference views
-    of the models, which share their arrays with the trained ones.{scaling}
+    of the models, which share their arrays with the trained ones. A batch entry no input declares
+    reaches the flows as `kwargs`, where a FLOW reads it with `kwargs.get`; the keywords given at
+    construction are `**__kwargs__`, which no flow can read.{scaling}
     \"\"\"
 
     OPTIMIZER_HASHES: dict[str, str] = {{{hashes}}}
 
-    def __init__(self, {self._learner_models}, **kwargs):
+    def __init__(self, {self._learner_models}, **__kwargs__):
         {sep2.join(body)}
 
     def training_step(self, {inputs}**kwargs):

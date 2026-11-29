@@ -454,9 +454,11 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
 
         Keyword-only because every caller of a flow -- the adapters, the distributed strategy --
         passes the batch by name, and a positional batch would silently take the entries in
-        declaration order.
+        declaration order. The batch entries no input declares arrive as `**kwargs`, where a FLOW reads
+        them with `kwargs.get`; without the parameter a flow reading `kwargs` would close over the
+        construction keywords of `__init__` instead.
         """
-        return f"*, {self._forward_inputs}" if self.inputs else ""
+        return f"*, {self._forward_inputs}, **kwargs" if self.inputs else "**kwargs"
 
     def _flow_step(self, inputs: str, output: str, layer: str | None, *, training: bool) -> str:
         """Emit one flow step, running a model in the mode this flow needs it in.
@@ -537,7 +539,7 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
         sep3 = "\n" + indent * 3
         inputs = self._forward_inputs
         inputs += ", " if inputs else ""
-        named = ", ".join(f"{name}={name}" for name in self.inputs)
+        named = ", ".join([*(f"{name}={name}" for name in self.inputs), "**kwargs"])
         every_model = ", ".join(self.models)
         attributes = [f"self._segment_{segment.optimizer}" for _, segment in self._segments]
         listed = f"[{', '.join(attributes)}]"
@@ -631,7 +633,9 @@ class {self.classname}:
 
     The batch travels by name: the flows and the steps below take one keyword argument per input, so
     whoever rebinds a step -- the distributed strategy replicating it across devices, above all --
-    hands the batch on as keyword arguments too.
+    hands the batch on as keyword arguments too. A batch entry no input declares travels as `**kwargs`,
+    where a FLOW reads it with `kwargs.get`; the keywords given at construction are `**__kwargs__`,
+    which no flow can read.
 
     The `keras.mixed_precision` global policy is deliberately not set here: it has to be in place
     before the models are built, which happens before this learner exists, so the training CLI sets
@@ -661,7 +665,7 @@ class {self.classname}:
     # so a state saved under another optimizer is reported instead of silently continued.
     OPTIMIZER_HASHES = {{{hashes}}}
 
-    def __init__(self, {self._learner_models}, **kwargs):
+    def __init__(self, {self._learner_models}, **__kwargs__):
         {sep2.join(body)}
 
     def training_step(self, {inputs}**kwargs):
