@@ -274,7 +274,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
     def _inference_flow_parts(self) -> tuple[list[str], list[str]]:
         """Split inference into the compilable `_flow_inference` definition and the `inference_step` body."""
         info = self._analyze_segment(self.inference_flow)
-        params = [n for n in info["external"] if n in self.inputs]
+        params = [*[n for n in info["external"] if n in self.inputs], "**kwargs"]
         body = self._with_autocast([line for line, _ in info["lines"]])
         defs = self._flow_function("_flow_inference", params, body, self.outputs)
         call = f"{', '.join(self.outputs)} = self._flow_inference({', '.join(params)})"
@@ -324,7 +324,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                 if mixed_precision_name is None
                 else f"{mixed_precision_name}.scale({scaled}).backward({backward_kwargs})"
             )
-            params = ["__need_update__", *[n for n in info["external"] if n in available]]
+            params = ["__need_update__", *[n for n in info["external"] if n in available], "**kwargs"]
             needed = {loss} | set(self.outputs) | statement_names(backward_line)[0]
             needed |= {n for later in infos[i + 1 :] for n in later["external"]}
             returns = [n for n in info["stores"] if n in needed]
@@ -425,6 +425,11 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         layers by name, and the training step binds the models, optimizers, clippers and gradient
         scalers as locals of its own next to `__need_update__`. A batch parameter or a value a flow
         stores under one of those names is what the flow or the step would read in its place.
+
+        `kwargs` is the batch entries no input declares: the steps and every flow function take them as
+        `**kwargs`, so an input of that name would be a duplicate parameter, and a flow storing one
+        would hide them from the FLOW code after it. The construction keywords are named `__kwargs__`,
+        a name no flow reads by accident.
         """
         reserved = {
             "self",
@@ -441,16 +446,17 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                 raise SpecError(
                     f'Name "{name}" is reserved by the generated PyTorch learner, so it cannot name an input: the '
                     "learner binds it for a model, an average of one, an optimizer, a gradient clipper or scaler, a "
-                    "flow layer or a value of its own, and the input, a parameter of the flow functions and steps, "
-                    "would stand in for it. Rename the input."
+                    "flow layer, the batch entries no input declares (**kwargs) or a value of its own, and the "
+                    "input, a parameter of the flow functions and steps, would stand in for it. Rename the input."
                 )
         units = [u for u in (*self.flow, *self.inference_flow) if not isinstance(u, OptimizerSegment)]
         for name in unique([n for _, output, _ in units for n in stored_names(output)]):
             if name in reserved:
                 raise SpecError(
                     f'A FLOW of the learner stores "{name}", which the generated learner already binds for a model, '
-                    "an average of one, an optimizer, a gradient clipper or scaler, a flow layer or a value of its "
-                    "own: the store would overwrite it before the flow or the step reads it. Rename the output."
+                    "an average of one, an optimizer, a gradient clipper or scaler, a flow layer, the batch entries "
+                    "no input declares (**kwargs) or a value of its own: the store would overwrite it before the "
+                    "flow or the step reads it. Rename the output."
                 )
 
     def _get_learner_script(self, initialized_layers: dict[str, str]) -> str:
@@ -488,9 +494,11 @@ class {self.classname}:
     `has_updated` reports that an apply was attempted, not that the gradient scaler let it land. `outputs`
     names the criteria the steps return, and `models`, `optimizers`, `optimizer_models`, `grad_scalers`,
     `learning_rates`, `weight_decays` and `param_group_names` expose what a trainer reads off the learner.
+    A batch entry no input declares reaches the flow functions as `**kwargs`, where a FLOW reads it with
+    `kwargs.get`; the keywords given at construction are `**__kwargs__`, a name no flow reads by accident.
     \"\"\"
 
-    def __init__(self, {self._learner_models}, **kwargs):
+    def __init__(self, {self._learner_models}, **__kwargs__):
         device_type = next({self.models[0]}.parameters()).device.type
         {sep.join([f"{m}.zero_grad()" for m in self.models])}
         {sep.join([f"{k} = {v}" for k, v in initialized_layers.items() if k != v])}

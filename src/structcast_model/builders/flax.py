@@ -488,6 +488,12 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
         Both halves are emitted into `__init__`, the flow functions as siblings of the step rather
         than as nested definitions: a flow reads everything it differentiates through its own
         parameters, so nesting it inside the step would only hide which values that is.
+
+        The batch entries no input declares reach every flow as the dict `kwargs`, the step's own. It is
+        a plain parameter and not `**kwargs` because `flax.nnx.value_and_grad` cannot resolve the
+        keywords of a call to a variadic parameter. A flow is a function defined inside `__init__`, which
+        binds only `__kwargs__`, so without the parameter a flow reading `kwargs` would find no such
+        name at all.
         """
         bodies = self._segment_bodies
         extras = [f", {segment.backward_kwargs}" if segment.backward_kwargs else "" for _, segment in self._segments]
@@ -508,11 +514,11 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
                 )
             returns = f"({', '.join(aux)},)"
             scaled = f"{segment.loss} * _loss_scale" if segment.scale else segment.loss
-            parameters = [*models, *passed, *(["_loss_scale"] if segment.scale else [])]
+            parameters = [*models, *passed, "kwargs", *(["_loss_scale"] if segment.scale else [])]
             definitions.append(f"def _flow_{segment.optimizer}({', '.join(parameters)}):")
             definitions += [f"    {line}" for line in [*body, f"return {scaled}, {returns}"]]
             argnums = f", argnums={tuple(range(len(owned)))}" if len(owned) > 1 else ""
-            values = [f"{name}={name}" for name in passed]
+            values = [*[f"{name}={name}" for name in passed], "kwargs=kwargs"]
             if segment.scale:
                 values.append(f"_loss_scale={segment.scale}.scale")
             arguments = ", ".join([*models, *values])
@@ -589,7 +595,9 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
 
         What a flow stores is bound in the enclosing step too, next to the names the step binds for
         itself: an output named like one of them would return the learning rates as a criterion, and
-        one named like a model would hand the optimizer something other than the module it owns.
+        one named like a model would hand the optimizer something other than the module it owns. A
+        stored `kwargs` would replace the batch entries no input declares, and be passed on to a later
+        flow beside them as a second parameter of that name.
         """
         shadows = [f"ema_{name}" for name in self.ema]
         for unit in self.flow:
@@ -622,17 +630,18 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
             if name in reserved:
                 raise SpecError(
                     f'Name "{name}" is reserved by the generated Flax learner, so it cannot name a model, an '
-                    "optimizer or an input: the learner takes each of them as a parameter of its steps and keeps "
-                    "its models and optimizers under attributes of its own and its flow layers under names the "
-                    "steps read. Rename it."
+                    "optimizer or an input: the learner takes each of them as a parameter of its steps, beside the "
+                    "batch entries no input declares (**kwargs), and keeps its models and optimizers under "
+                    "attributes of its own and its flow layers under names the steps read. Rename it."
                 )
         stored = unique([n for flow in (self.flow, self.inference_flow) for u in flow for n in _stores(u)])
         for name in [*stored, *self.outputs]:
-            if name in {*state, *shadows, *self._step_locals, *self.layers}:
+            if name in {*state, *shadows, *self._step_locals, *self.layers, "kwargs"}:
                 raise SpecError(
                     f'A FLOW of the learner stores "{name}", which the generated training step already binds for '
-                    "a model, an average of one, an optimizer, a flow layer or a value of its own: the store would "
-                    "overwrite it before the step reads it. Rename the output."
+                    "a model, an average of one, an optimizer, a flow layer, the batch entries no input declares "
+                    "(**kwargs) or a value of its own: the store would overwrite it before the step reads it. "
+                    "Rename the output."
                 )
 
     def _get_learner_script(self, initialized_layers: dict[str, str]) -> str:
@@ -730,12 +739,14 @@ class {self.classname}:
     by comparing the first optimizer's applied count across its update -- without a window every
     step applies -- and `updates` accumulates it. `restore_counters` seeds both from a checkpoint.
     `outputs` names the criteria the steps return, and `inference_step` runs against inference views
-    of the models, which share their arrays with the trained ones.{scaling}
+    of the models, which share their arrays with the trained ones. A batch entry no input declares
+    reaches the flows as `kwargs`, where a FLOW reads it with `kwargs.get`; the keywords given at
+    construction are `**__kwargs__`, a name no flow reads by accident.{scaling}
     \"\"\"
 
     OPTIMIZER_HASHES: dict[str, str] = {{{hashes}}}
 
-    def __init__(self, {self._learner_models}, **kwargs):
+    def __init__(self, {self._learner_models}, **__kwargs__):
         {sep2.join(body)}
 
     def training_step(self, {inputs}**kwargs):
