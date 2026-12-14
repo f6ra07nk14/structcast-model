@@ -1,3 +1,10 @@
+## [6.2.1](https://github.com/f6ra07nk14/structcast-model/compare/v6.2.0...v6.2.1) (2026-12-14)
+
+
+### 🔧 Fixes
+
+* **torch:** keep the input dtype in LazyRMSNorm and LazyLayerNorm under CUDA autocast ([90c9d44](https://github.com/f6ra07nk14/structcast-model/commit/90c9d444fc0d43681b39bb78a84f0f2a5b01c1fb)), closes [#42](https://github.com/f6ra07nk14/structcast-model/issues/42)
+
 ## [6.2.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.1.0...v6.2.0) (2026-11-29)
 
 
