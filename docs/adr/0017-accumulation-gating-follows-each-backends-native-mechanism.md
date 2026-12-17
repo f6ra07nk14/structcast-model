@@ -9,6 +9,13 @@
 > the flax half of the "one learner, one window" validation are replaced by in-step /
 > public-property detection on the first optimizer.
 
+> **Amended: the torch gate is `steps % k`.** The `(step + 1) % k` formula below was written for a
+> counter read before its increment. Once the learner owned its counters (ADR-0018) the step
+> incremented first and the gate kept `+ 1`, so every window closed one call early: with `k = 4` the
+> applies landed on calls 3, 7, 11. The generated gate now reads `self._steps % k == 0` after the
+> increment, so the apply, `zero_grad`, the EMA update and the DDP / FSDP2 sync flag land on calls
+> `k`, `2k`, ... as on flax and keras, and a checkpoint restored by `restore_counters` keeps its phase.
+
 `ACCUMULATE_GRADIENTS` was a shared schema field on `UserDefinedLearner`, on the theory that gradient
 accumulation is portable (ADR-0012). Practice disagreed per backend: torch derives a host-side
 `(step + 1) % k` gate; keras mapped the field onto the optimizer's own `gradient_accumulation_steps`
@@ -73,8 +80,9 @@ rejected (`ValueError`) — either would break the identity that `mini_step` is 
 the update-call count, which is what lets `update()` return `step % self._accumulate == 0` with no
 device read — the trainer's step counter is 1-based and increments before it asks, so the step *is*
 the call count, and the apply lands on the k-th call. The cadence therefore follows the native
-mechanism (windows of exactly `k`), not the torch learners' historically short first window, whose
-`(step + 1)` gate is self-consistent only because it also drives the apply.
+mechanism (windows of exactly `k`), which the torch learners now share: their gate was
+`(step + 1) % k` after the counter's own increment, so the first window held `k - 1` calls and the
+apply landed one call early every time.
 No `MultiSteps` means a window of one, and the same formula holds. This reverses ADR-0013 because
 the constraints dissolve its objections: with no skip predicate the device counter can never disagree
 with the host formula, the `use_grad_mean` default replaces the previously emitted `loss / k`

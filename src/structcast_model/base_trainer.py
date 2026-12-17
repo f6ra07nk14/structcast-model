@@ -511,6 +511,20 @@ class BaseTrainer(BaseInfo[ModelT]):
         self._dispatch("on_training_end")
         return logs
 
+    def evaluate_models(self, __inputs__: Mapping[str, Any]) -> dict[str, Any]:
+        """Perform an evaluation step on the models.
+
+        Override this to change how a validation batch is run; ``evaluate`` calls it once per batch,
+        as ``train`` calls ``update_models``.
+
+        Args:
+            __inputs__ (Mapping[str, Any]): The inputs for the evaluation step.
+
+        Returns:
+            dict[str, Any]: The criteria for tracking.
+        """
+        return self.learner.inference_step(**__inputs__)
+
     def evaluate(self, dataset: DatasetLike | Callable[[], DatasetLike]) -> Mapping[str, float]:
         """Evaluate the model on the given dataset.
 
@@ -526,7 +540,7 @@ class BaseTrainer(BaseInfo[ModelT]):
         for index, data in enumerate(get_dataset(dataset), start=1):
             self._dispatch("on_validation_step_begin")
             elapsed_time -= time()
-            logs = self.tracker(**self.learner.inference_step(**data))
+            logs = self.tracker(**self.evaluate_models(data))
             self.sync()
             elapsed_time += time()
             logs["elapsed_time"] = elapsed_time / index

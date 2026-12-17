@@ -44,10 +44,11 @@ must count it. Only the learner sees every `training_step` call.
 `updates` and `has_updated` come from wherever the apply decision actually lives:
 
 - **torch** — the learner's own gate arithmetic, moved inside `training_step`: increment
-  `self._steps`, gate on `(self._steps + 1) % k == 0`. Under the trainer's old 1-based clock this is
-  cadence-identical to the previous `(step + 1) % k`, so the historically short first window is
-  preserved. `GradScaler` skips keep the intent semantics ADR-0017 accepted for torch: the gate
-  reports that an apply was attempted, not that the scaler let it land.
+  `self._steps`, gate on `self._steps % k == 0`, so the apply lands on calls `k`, `2k`, ... (this
+  entry first kept the `+ 1` of the pre-increment clock, `(self._steps + 1) % k`, which closed every
+  window one call early; see the amendment to ADR-0017). `GradScaler` skips keep the intent
+  semantics ADR-0017 accepted for torch: the gate reports that an apply was attempted, not that the
+  scaler let it land.
 - **keras** — a post-step read of the inner optimizer's private counter: `updates = raw // k`, and
   `has_updated` by delta against the previous read. This turns ADR-0017's prediction into genuine
   detection: the accepted edge where the pre-step read "cannot foresee the NaN" and misreports for

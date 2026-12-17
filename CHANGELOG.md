@@ -1,3 +1,53 @@
+## [6.2.1](https://github.com/f6ra07nk14/structcast-model/compare/v6.2.0...v6.2.1) (2026-12-14)
+
+
+### 🔧 Fixes
+
+* **torch:** keep the input dtype in LazyRMSNorm and LazyLayerNorm under CUDA autocast ([90c9d44](https://github.com/f6ra07nk14/structcast-model/commit/90c9d444fc0d43681b39bb78a84f0f2a5b01c1fb)), closes [#42](https://github.com/f6ra07nk14/structcast-model/issues/42)
+
+## [6.2.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.1.0...v6.2.0) (2026-11-29)
+
+
+### 📔 Docs
+
+* **torch:** describe the accumulation window as closing on the k-th call ([e45aa34](https://github.com/f6ra07nk14/structcast-model/commit/e45aa34b075d700deacbc575963ff4c1f94f7dd0))
+
+
+### 💎 Features
+
+* **builders:** hand the batch entries no input declares to every flow function ([342edd9](https://github.com/f6ra07nk14/structcast-model/commit/342edd9d12918522a54eaf5576d4d73fc087f948))
+
+
+### 🔧 Fixes
+
+* **builders:** ask the keras training and inference steps for their own kwargs reads ([9959065](https://github.com/f6ra07nk14/structcast-model/commit/995906529db82b905b80d79b979ea310153ea152))
+* **builders:** hand a keras step only the entries a flow reads, reject a stored kwargs in flax ([d3979ee](https://github.com/f6ra07nk14/structcast-model/commit/d3979ee6f96aabf8c5629bcebf70b8ab62066c38))
+* **torch:** apply the accumulated update on the Nth micro-batch, not the one before ([f451739](https://github.com/f6ra07nk14/structcast-model/commit/f451739069e677a7c70154724210e8093e61fefe))
+
+## [6.1.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.0.1...v6.1.0) (2026-11-29)
+
+
+### 💎 Features
+
+* **trainer:** add evaluate_models hook to BaseTrainer ([cba9cff](https://github.com/f6ra07nk14/structcast-model/commit/cba9cff9a35f2f65bbc702583446c531cbcb478a))
+
+## [6.0.1](https://github.com/f6ra07nk14/structcast-model/compare/v6.0.0...v6.0.1) (2026-09-25)
+
+
+### 📔 Docs
+
+* **agents:** point the issue tracker at structcast-model [skip ci] ([5c6415c](https://github.com/f6ra07nk14/structcast-model/commit/5c6415c8dcac4a3eca02b25daceb123d42bb1ac7))
+
+
+### 🔧 Fixes
+
+* **torch:** print a failing rank's traceback and abort its process group ([5880169](https://github.com/f6ra07nk14/structcast-model/commit/588016961354b1ce6fe0779c467f195a80e056d7)), closes [#34](https://github.com/f6ra07nk14/structcast-model/issues/34)
+
+
+### 🚨 Tests
+
+* **flax:** reject a non-callable tensor initializer ([59b564d](https://github.com/f6ra07nk14/structcast-model/commit/59b564d7b190610fe183624133e5b83652cb60c9)), closes [#22](https://github.com/f6ra07nk14/structcast-model/issues/22)
+
 ## [6.0.0](https://github.com/f6ra07nk14/structcast-model/compare/v5.0.0...v6.0.0) (2026-09-25)
 
 
