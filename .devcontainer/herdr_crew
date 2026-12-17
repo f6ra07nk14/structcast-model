@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Spawn the standard crew in the current Herdr session, one tab per group,
+# panes in a grid. Named agents are addressable: herdr agent prompt worker_fable "..." --wait
+# Run clean_herdr first to tear down a previous crew.
+# Usage: herdr_crew [project-dir]
+set -euo pipefail
+CWD="${1:-$PWD}"
+
+# tab-label|agent-name|kind|native args
+CREW=(
+  'lead|project_leader|claude|--model  claude-opus-5-5 --effort high --dangerously-skip-permissions'
+  # 'lead|project_leader|pi|--model vllm --thinking max'
+  'claude|worker_opus_a|claude|--model claude-opus-5-5 --effort xhigh --dangerously-skip-permissions'
+  'openproject|op_tracker|codex|-m gpt-6.2-sol -c model_reasoning_effort="xhigh"'
+  'websearch|worker_gemini|agy|--model gemini-4-hydrogen-high --dangerously-skip-permissions'
+)
+
+# Tab layout is a near-square grid: cols = ceil(sqrt(n)), rows = ceil(n / cols),
+# filled column by column in CREW order. `--ratio` is the share the ORIGINAL pane
+# keeps, so splitting a pane that must become k cells uses ratio 1/k, then the
+# new pane is split again with 1/(k-1), and so on, which yields equal cells.
+declare -A tab_count=()
+for entry in "${CREW[@]}"; do IFS='|' read -r tab _ <<<"$entry"; tab_count[$tab]=$(( ${tab_count[$tab]:-0} + 1 )); done
+
+# grid_panes <root_pane> <n>: print n pane ids (root first), laid out as a grid.
+grid_panes() {
+  local root=$1 n=$2 cols rows col_root cell remaining_cols col_n remaining_rows i
+  cols=$(python3 -c "import math; print(math.ceil(math.sqrt($n)))")
+  rows=$(( (n + cols - 1) / cols ))
+  local -a col_roots=("$root")
+  col_root=$root
+  for (( i = cols; i > 1; i-- )); do
+    col_root=$(herdr pane split "$col_root" --direction right --ratio "$(python3 -c "print(1/$i)")" \
+                 --cwd "$CWD" --no-focus | jq -r '.result.pane.pane_id')
+    col_roots+=("$col_root")
+  done
+  local placed=0
+  for col_root in "${col_roots[@]}"; do
+    col_n=$(( n - placed < rows ? n - placed : rows ))
+    cell=$col_root; echo "$cell"
+    for (( i = col_n; i > 1; i-- )); do
+      cell=$(herdr pane split "$cell" --direction down --ratio "$(python3 -c "print(1/$i)")" \
+               --cwd "$CWD" --no-focus | jq -r '.result.pane.pane_id')
+      echo "$cell"
+    done
+    placed=$(( placed + col_n ))
+  done
+}
+
+cur_tab=""; panes=()
+for entry in "${CREW[@]}"; do
+  IFS='|' read -r tab name kind args <<<"$entry"
+  if [[ $tab != "$cur_tab" ]]; then
+    root=$(herdr tab create --label "$tab" --cwd "$CWD" | jq -r '.result.root_pane.pane_id')
+    mapfile -t panes < <(grid_panes "$root" "${tab_count[$tab]}")
+    cur_tab=$tab
+  fi
+  pane=${panes[0]}; panes=("${panes[@]:1}")
+  if herdr agent get "$name" >/dev/null 2>&1; then
+    echo "WARN: agent '$name' still exists (probably in this script's own tab); leaving pane $pane empty" >&2
+    continue
+  fi
+  herdr pane rename "$pane" "$name" >/dev/null
+  # shellcheck disable=SC2086
+  herdr agent start "$name" --kind "$kind" --pane "$pane" --timeout 120000 -- $args \
+    || echo "WARN: $name did not report ready; check with: herdr agent get $name" >&2
+done
+herdr agent list | jq -r '.result.agents[] | "\(.agent_status)\t\(.pane_id)"'

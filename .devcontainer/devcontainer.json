@@ -10,20 +10,26 @@
     "remoteUser": "vscode",
     "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
     "features": {
-        // docker-outside-of-docker declares its own bind mount of the host
-        // /var/run/docker.sock to /var/run/docker-host.sock and installs an
-        // entrypoint that socat-proxies it back to /var/run/docker.sock owned
-        // by remoteUser. Do not add a manual /var/run/docker.sock mount below:
-        // it would occupy the path that proxy has to create.
+        // docker-outside-of-docker mounts the host socket at
+        // /var/run/docker-host.sock and may also create a socat proxy at
+        // /var/run/docker.sock. Do not add a manual /var/run/docker.sock mount
+        // below; the feature creates its proxy at that path. The proxy closes
+        // the attach stream 0.5 s after the client half-closes it. The host
+        // socket is therefore made the default CLI context on create and on
+        // every attach. `sudo docker`
+        // (root's config, no stored context) and
+        // `docker -H unix:///var/run/docker.sock` still go through the proxy
+        // and keep that 0.5 s limit. DOCKER_CONTEXT and --context select a
+        // remote context.
         "ghcr.io/devcontainers/features/docker-outside-of-docker:latest": {},
         "ghcr.io/devcontainers/features/git:latest": {},
         "ghcr.io/devcontainers/features/git-lfs:latest": {},
         "ghcr.io/devcontainers/features/github-cli:latest": {},
         "ghcr.io/devcontainers/features/node:latest": {
-            "version": "20"
+            "version": "24"
         }
     },
-    "initializeCommand": "bash -lc 'mkdir -p \"$HOME/.codex\" \"$HOME/.claude\" \"$HOME/.gemini/antigravity-cli\" \"$HOME/.gemini/config\" \"$HOME/.config/herdr\" \"$HOME/.local/state/herdr\" && if [ ! -e \"$HOME/.claude.json\" ]; then printf \"{}\\n\" > \"$HOME/.claude.json\" && chmod 600 \"$HOME/.claude.json\"; fi'",
+    "initializeCommand": "bash -lc 'mkdir -p \"$HOME/.codex\" \"$HOME/.claude\" \"$HOME/.pi\" \"$HOME/.gemini/antigravity-cli\" \"$HOME/.gemini/config\" \"$HOME/.config/herdr\" \"$HOME/.local/state/herdr\" && if [ ! -e \"$HOME/.claude.json\" ]; then printf \"{}\\n\" > \"$HOME/.claude.json\" && chmod 600 \"$HOME/.claude.json\"; fi'",
     "runArgs": [
         // GPUs for this container itself. Sibling containers started through
         // the forwarded Docker socket are created by the host daemon, so they
@@ -41,7 +47,8 @@
         "UV_LINK_MODE": "copy",
         "CODEX_HOME": "/home/vscode/.codex",
         "CLAUDE_HOME": "/home/vscode/.claude",
-        "TERM": "xterm-256color"
+        "TERM": "xterm-256color",
+        "PI_CLIPBOARD_OSC52": "1"
     },
     "mounts": [
         "source=uv-cache,target=/home/vscode/.cache/uv,type=volume",
@@ -58,6 +65,7 @@
         // container unless the host home layout matches.
         "source=${localEnv:HOME}/.claude.json,target=/home/vscode/.claude.json,type=bind",
         "source=${localEnv:HOME}/.claude,target=/home/vscode/.claude,type=bind",
+        "source=${localEnv:HOME}/.pi,target=/home/vscode/.pi,type=bind",
         // Persist Antigravity CLI settings and workspace conversation indexes.
         "source=${localEnv:HOME}/.gemini/antigravity-cli,target=/home/vscode/.gemini/antigravity-cli,type=bind",
         // Persist Antigravity CLI global customizations, including Herdr hooks.
