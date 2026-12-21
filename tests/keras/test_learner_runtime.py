@@ -23,7 +23,7 @@ import keras
 from structcast_model.base_trainer import BaseInfo, Learner, SimpleDataProvider
 from structcast_model.builders.keras import KerasBuilder, KerasLearnerBuilder
 from structcast_model.keras import KerasDistributedStrategy, KerasTrainingStateSaver, restore_training_state
-from structcast_model.keras.trainer import KerasTracker, KerasTrainer, initial_model
+from structcast_model.keras.trainer import KerasBestCriterion, KerasTracker, KerasTrainer, initial_model
 from structcast_model.loggers.base import NullLogger
 from structcast_model.loggers.state_backends import KerasStateBackend
 from structcast_model.utils.base import load_any
@@ -622,3 +622,48 @@ def test_checkpoint_weights_match_ema_and_resume_continues_raw_updates(tmp_path:
     resumed.training_step(**BATCH)
     assert _moved(_values(model.trainable_variables), _values(fresh.trainable_variables)) == 0.0
     assert _moved(_averages(learner), _averages(resumed)) == 0.0
+
+
+def test_the_best_validation_score_belongs_to_the_weights_the_checkpoint_ships(tmp_path: Path) -> None:
+    """The validated weights are the saved ones, and the resume data keeps the weights training stepped.
+
+    An averaging run ships the optimizer's average as its inference weights, so the validation number
+    that decides whether an epoch is the best has to be measured on that average: a validation stage
+    whose every step swapped once more would score the raw weights and rank checkpoints by a number
+    belonging to weights nobody saved. The raw weights still travel in the resume data, or the next
+    run would continue from the average instead of from where the optimizer left off.
+    """
+
+    class Recorder(NullLogger):
+        def publish_checkpoint(self, directory: Path, reference: str) -> None:
+            copytree(directory, tmp_path / "saved")
+
+    keras.backend.clear_session()
+    learner_type = _averaged(tmp_path, "validated")
+    model = _models(tmp_path)[0]
+    learner = learner_type(model)
+    strategy = KerasDistributedStrategy()
+    logger = Recorder()
+    best = KerasBestCriterion(target="val_loss", save=True)
+    KerasTrainer(
+        learner=learner,
+        tracker=KerasTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[BATCH] * 3, validation_dataset=[BATCH]),
+        callbacks=[best, KerasTrainingStateSaver(logger=logger, strategy=strategy, bests=[best])],
+    ).fit(epochs=1)
+    keras.backend.clear_session()
+    shipped = _models(tmp_path)[0]
+    resumed = learner_type(shipped)
+    strategy.load_state_dict(resumed.models, {}, None, KerasStateBackend().load(tmp_path / "saved" / "weights.npz"))
+
+    assert best.value == pytest.approx(_squared_error(_values(shipped.trainable_variables)), rel=1e-5)
+    assert best.value != pytest.approx(_squared_error(_values(model.trainable_variables)), rel=1e-5)
+    restore_training_state(
+        resume=str(tmp_path / "saved"),
+        strategy=strategy,
+        models=resumed.models,
+        learner=resumed,
+        start_epoch=1,
+        logger=logger,
+    )
+    assert _moved(_values(model.trainable_variables), _values(shipped.trainable_variables)) == 0.0

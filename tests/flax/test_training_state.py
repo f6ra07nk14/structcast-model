@@ -213,6 +213,36 @@ def test_a_loss_scale_that_moved_comes_back_from_the_saved_state(
     assert restored.growth_interval == 1
 
 
+def test_a_state_without_the_loss_scale_is_refused_before_anything_is_loaded(
+    make_learner: Callable[..., Any], strategy: FlaxDistributedStrategy
+) -> None:
+    """A loss-scaled learner must not resume a state that carries no scale for it, nor half-resume it.
+
+    Restarting the scale at its configured value would spend again the steps the saved run took to
+    find it, overflowing through each one. The refusal must also come before the weights and the
+    optimizer are written: a learner left holding the saved weights but its own scale and counters is
+    neither the saved run nor a fresh one.
+    """
+    recorder = _RecordingLogger()
+    _trainer(make_learner(), [FlaxTrainingStateSaver(logger=recorder, strategy=strategy)]).fit(epochs=1)
+    saved, _ = recorder.states[-1]
+    resumed = make_learner(seed=7, scaled=True)
+    kernel = jnp.copy(resumed.models["model"].fc.kernel[...])
+
+    with pytest.raises(ValueError, match="no loss scale for 'optimizer_dynamic_scale'"):
+        restore_training_state(
+            resume="whatever",
+            strategy=strategy,
+            models=resumed.models,
+            learner=resumed,
+            start_epoch=1,
+            logger=_StateLogger(saved),
+        )
+
+    assert not jnp.array_equal(kernel, saved["models"]["model"]["fc"]["kernel"])
+    assert jnp.array_equal(kernel, resumed.models["model"].fc.kernel[...])
+
+
 def test_the_best_criterion_references_the_shared_epoch_checkpoint(
     make_learner: Callable[..., Any], strategy: FlaxDistributedStrategy
 ) -> None:

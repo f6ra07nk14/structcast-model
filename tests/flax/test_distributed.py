@@ -21,6 +21,7 @@ import pytest
 from flax import nnx
 from structcast_model.builders.flax import FlaxBuilder, FlaxLearnerBuilder
 from structcast_model.flax.distributed import MODEL_AXIS, FlaxDistributedStrategy
+from structcast_model.utils.base import load_any
 from tests import FIXTURES_DIR
 
 CFG_DIR = FIXTURES_DIR / "cfg" / "flax"
@@ -942,3 +943,76 @@ def test_a_state_restored_on_four_devices_lands_on_the_live_run_s_sharding(tmp_p
     restored = _run_script(RESTORE_SCRIPT, tmp_path, str(states_path), devices=4)
 
     _assert_same_state(saved, restored, devices=4)
+
+
+CROSS_TOPOLOGY_SCRIPT = """
+import json, sys
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+import jax.numpy as jnp
+from flax import nnx
+from structcast_model.flax.distributed import FlaxDistributedStrategy
+from structcast_model.flax.trainer import restore_training_state
+from structcast_model.loggers.base import NullLogger
+from structcast_model.loggers.state_backends import save_checkpoint
+
+def load(path, name):
+    spec = spec_from_file_location(name, path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+directory, name = Path(sys.argv[1]), sys.argv[2]
+saving = name == "averaged"
+strategy = FlaxDistributedStrategy(preset="fsdp", min_size=0)
+# Another seed on the resuming side, so equal weights can only be the restored ones.
+model = load(directory / "model.py", "generated_model").Model(rngs=nnx.Rngs(0 if saving else 1))
+strategy.wrap({"model": model})
+learner = load(directory / f"{name}.py", "generated_learner").Learner(model)
+checkpoint = directory / "checkpoint"
+if saving:
+    for _ in range(2):
+        learner.training_step(x=jnp.asarray([[1.0, 0.5, -0.5, 2.0]]), y=jnp.asarray([[1.0, -1.0]]))
+    states = strategy.checkpoint_state(dict(learner.models), learner.optimizers)
+    states["grad_scalers"] = {}
+    states["meta"] = {"epoch": 1, "step": learner.steps, "update": learner.updates}
+    save_checkpoint(checkpoint, states, orbax=True)
+    (checkpoint / "manifest.json").write_text(
+        json.dumps({"format": "orbax", "weights": "weights", "resume": "resume", "bests": []})
+    )
+else:
+    restore_training_state(
+        resume=str(checkpoint), strategy=strategy, models=dict(learner.models), learner=learner,
+        start_epoch=1, logger=NullLogger(),
+    )
+print(json.dumps({
+    "devices": {key: m.fc.kernel[...].sharding.num_devices for key, m in learner.models.items()},
+    "kernel": learner.models["model"].fc.kernel[...].tolist(),
+    "step": int(nnx.state(learner.optimizers["optimizer"]).step[...]),
+    "counters": [learner.steps, learner.updates],
+}))
+"""
+
+
+def test_a_checkpoint_sharded_on_four_devices_resumes_on_one_without_its_average(tmp_path: Path) -> None:
+    """A resume reads the saved arrays whatever the mesh that wrote them, the dropped average's too.
+
+    The declared model restores onto the live one-device layout. The average the learner no longer
+    declares has no live layout at all, so it is read back to host memory: restoring either onto the
+    saved four-device shardings fails on a machine that does not have four devices.
+    """
+    learner_yaml = CFG_DIR / "LinearLearner.yaml"
+    FlaxBuilder.from_path(CFG_DIR / "Linear.yaml")()(tmp_path / "model.py")
+    for name, average in (("averaged", True), ("plain", False)):
+        raw = {**load_any(learner_yaml), "EMA": {"model": average}}
+        FlaxLearnerBuilder(raw=raw, current_path=str(learner_yaml))()(tmp_path / f"{name}.py")
+
+    saved = _run_script(CROSS_TOPOLOGY_SCRIPT, tmp_path, str(tmp_path), "averaged", devices=4)
+    restored = _run_script(CROSS_TOPOLOGY_SCRIPT, tmp_path, str(tmp_path), "plain", devices=1)
+
+    assert saved["devices"] == {"model": 4, "ema_model": 4}
+    assert restored["devices"] == {"model": 1}
+    assert saved["step"] == 2
+    assert saved["counters"] == [2, 2]
+    for entry in ("kernel", "step", "counters"):
+        assert restored[entry] == saved[entry], entry

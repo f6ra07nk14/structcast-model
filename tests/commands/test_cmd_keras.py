@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.util import module_from_spec, spec_from_file_location
 import inspect
+import json
 import logging
 from math import isfinite
 import os
@@ -1115,6 +1116,33 @@ def test_train_resumes_from_a_saved_training_state(
     assert [metric.step for metric in history] == [3]
     # Training continued from the restored weights rather than from a fresh initialization.
     assert history[0].value < first.data.metrics["loss"]
+
+
+def test_train_resumes_the_best_records_the_saved_state_carries(
+    tmp_path: Path, cli_runner: CliRunner, patterns: tuple[str, str]
+) -> None:
+    """A resumed run measures improvement against the best the earlier run reached, not from scratch.
+
+    Starting over from infinity would announce the first resumed epoch as the best even when an
+    earlier one was better, and repoint the saved best's reference at the worse weights. The saved
+    record is lowered to a value no epoch reaches, so the record the resumed run publishes shows
+    whether the run kept it.
+    """
+    _train(cli_runner, patterns, tmp_path, experiment="keras-bests", epochs=1)
+    (saved,) = (tmp_path / "mlruns").rglob("checkpoint-*")
+    manifest = json.loads((saved / "manifest.json").read_text())
+    (record,) = [record for record in manifest["bests"] if record["target"] == "val_loss"]
+    record["value"] = 0.0
+    (saved / "manifest.json").write_text(json.dumps(manifest))
+
+    _train(cli_runner, patterns, tmp_path, experiment="keras-bests", epochs=2, extra=["--resume", str(saved)])
+
+    resumed = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"),
+        key=lambda path: load_checkpoint(path, orbax=False)["meta"]["epoch"],
+    )
+    bests = json.loads((resumed / "manifest.json").read_text())["bests"]
+    assert [best for best in bests if best["target"] == "val_loss"] == [record]
 
 
 def test_train_refuses_a_state_written_on_another_keras_backend(

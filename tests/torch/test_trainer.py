@@ -689,7 +689,11 @@ def test_two_improvements_share_one_weights_snapshot(tmp_path: Path) -> None:
 def test_resume_mid_window_discards_unfinished_gradients(
     tmp_path: Path, dcp: bool, updates: int, optimizer: Any
 ) -> None:
-    """Saving keeps live gradients while a restart uses only new batches for the next update."""
+    """Saving keeps live gradients while a restart uses only new batches for the next update.
+
+    The rate a per-epoch schedule already moved must come back too, even before the first update,
+    when the optimizer has no state for DCP to restore: otherwise the next update uses the base rate.
+    """
 
     def build() -> Any:
         model = torch.nn.Linear(2, 1)
@@ -709,6 +713,7 @@ def test_resume_mid_window_discards_unfinished_gradients(
     for index in range(1, 4):
         microstep(learner, index)
     learner.restore_counters(steps=updates * 4 + 3, updates=updates)
+    learner.optimizers["opt"].param_groups[0]["lr"] = 0.05
     trainer = TorchTrainer(
         device="cpu",
         learner=learner,
@@ -730,6 +735,7 @@ def test_resume_mid_window_discards_unfinished_gradients(
         resume=str(recorder.path), strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=recorder
     )
     assert (fresh.steps, fresh.updates) == (updates * 4 + 3, updates)
+    assert fresh.optimizers["opt"].param_groups[0]["lr"] == 0.05
     assert all(p.grad is None for p in fresh.models["model"].parameters())
     learner.optimizers["opt"].zero_grad()
     for item in (learner, fresh):
@@ -739,6 +745,48 @@ def test_resume_mid_window_discards_unfinished_gradients(
     torch.testing.assert_close(
         fresh.optimizers["opt"].state_dict()["state"], learner.optimizers["opt"].state_dict()["state"], rtol=0, atol=0
     )
+
+
+def test_resume_restores_the_loss_scale_the_run_learned(tmp_path: Path) -> None:
+    """A float16 run's loss scale and growth count are learned state, so a resume must carry them on.
+
+    Restarting at the initial scale overflows again and skips updates until the scale backs off to
+    where the interrupted run already was, so the resumed updates differ from an uninterrupted run.
+    """
+
+    def build() -> Any:
+        model = torch.nn.Linear(2, 1)
+        learner: Any = _StubLearner(
+            models={"model": model}, optimizers={"opt": torch.optim.SGD(model.parameters(), lr=0.1)}
+        )
+        learner.grad_scalers = {"opt": torch.amp.GradScaler("cpu")}
+        return learner
+
+    learner = build()
+    model, opt, scaler = learner.models["model"], learner.optimizers["opt"], learner.grad_scalers["opt"]
+    for factor in (float("inf"), 1.0):  # One overflow backs the scale off, one clean step counts toward growth.
+        scaler.scale(model(torch.ones(1, 2)).sum() * factor).backward()
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad()
+    saved = scaler.state_dict()
+    assert (saved["scale"], saved["_growth_tracker"]) == (2.0**15, 1)
+    learner.restore_counters(steps=2, updates=1)
+    learner.has_updated = True
+    trainer = TorchTrainer(
+        device="cpu",
+        learner=learner,
+        tracker=TorchTracker.from_criteria(["loss"], distributed=False),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    strategy = SingleDeviceStrategy(device="cpu")
+    TrainingStateSaver(logger=recorder, strategy=strategy).on_epoch_end(trainer)
+    fresh = build()
+    restore_training_state(
+        resume=str(recorder.path), strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=recorder
+    )
+    assert fresh.grad_scalers["opt"].state_dict() == saved
 
 
 def test_hidden_fsdp_accumulation_restarts_with_a_fresh_window(tmp_path: Path, single_process_gloo: None) -> None:

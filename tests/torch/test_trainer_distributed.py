@@ -20,6 +20,7 @@ import pytest
 import torch.multiprocessing as mp
 from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
+from structcast_model import checkpoints
 from structcast_model.base_trainer import SimpleDataProvider
 from structcast_model.loggers.base import NullLogger
 from structcast_model.torch.distributed import (
@@ -708,6 +709,25 @@ def _checkpoint_learner(
     return learner
 
 
+def _refuse_partial_checkpoints(
+    rank: int, partial: pathlib.Path, complete: pathlib.Path, strategy: Any, learner: Any, logger: NullLogger
+) -> None:
+    """Fail every rank on rank 0's validation, before any of them loads or publishes a partial checkpoint."""
+    if rank == 0:
+        copytree(complete, partial)
+        (partial / "resume.pt").unlink()
+    with pytest.raises(RuntimeError, match="Invalid resume location"):
+        restore_training_state(
+            resume=str(partial), strategy=strategy, models=learner.models, learner=learner, start_epoch=1, logger=logger
+        )
+    # A save that left its resume data out must not reach the logger.
+    with (
+        pytest.raises(RuntimeError, match="Incomplete pt checkpoint"),
+        checkpoints.saving(logger, (), storage="pt", strategy=strategy) as path,
+    ):
+        strategy.primary(lambda: torch.save({}, path / "weights.pt"))
+
+
 def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
     """Exercise the collective saver, the shared restore path and a failed primary write."""
 
@@ -785,6 +805,7 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
             restore_training_state(
                 resume="missing", strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=logger
             )
+        _refuse_partial_checkpoints(rank, pathlib.Path(result_dir) / "partial", checkpoint, strategy, fresh, logger)
         with pytest.raises(ValueError, match="no state for model"):
             strategy.load_state_dict(live.models, {}, None, {"models": {}} if rank == 0 else None)
         _report(result_dir, rank, {"complete": True})
@@ -793,5 +814,9 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
 
 
 def test_checkpoint_publication_and_next_update_across_ranks(tmp_path: pathlib.Path) -> None:
-    """Both layouts resume with fresh gradients and a writer failure reaches both ranks."""
+    """Both layouts resume with fresh gradients, and rank 0's I/O or validation failure reaches both ranks.
+
+    A peer that missed the failure would enter the next collective alone and hang. The gloo group timeout
+    in `_init` bounds that hang so the test fails instead of stalling.
+    """
     assert all(result["complete"] for result in _spawn(_checkpoint_publication_worker, tmp_path))

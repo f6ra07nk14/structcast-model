@@ -872,6 +872,21 @@ def test_train_resumes_from_a_saved_training_state(tmp_path: pathlib.Path) -> No
     assert any(record["reference"] for record in restored["bests"])
 
 
+def test_train_checkpoint_records_the_bests_of_the_epoch_it_holds(tmp_path: pathlib.Path) -> None:
+    """The monitors update before the saver runs, so a checkpoint carries the bests its own epoch set.
+
+    A saver running first publishes the previous epoch's records: the first checkpoint would carry no
+    best at all and no criterion would point at its weights, so a run resumed from it loses the improvement.
+    """
+    _invoke_train(tmp_path, epochs=1)
+    (manifest,) = (tmp_path / "mlruns").rglob("manifest.json")
+    saved = json.loads(manifest.read_text())
+    assert [(r["target"], r["step"], r["value"], r["reference"]) for r in saved["bests"]] == [
+        ("acc", 3, pytest.approx(0.9), saved["reference"]),
+        ("loss", 3, 0.5, None),
+    ]
+
+
 def test_train_resumes_the_averaged_shadow_models_the_learner_declares(tmp_path: pathlib.Path) -> None:
     """A resume restores everything the learner calls a model, which is more than the command built.
 

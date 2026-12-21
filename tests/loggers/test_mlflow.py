@@ -126,3 +126,32 @@ def test_mlflow_checkpoint_keeps_shards_across_runs(mlflow_store: Any, tmp_path:
         assert (downloaded / "weights/.metadata").read_bytes() == b"index"
         assert (downloaded / "weights/part").read_bytes() == b"shard"
     assert not downloaded.exists()
+
+
+def test_mlflow_interrupted_publication_never_exposes_a_manifest(
+    mlflow_store: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A payload upload failing midway must leave no manifest behind and must reach the caller.
+
+    Readers trust any checkpoint carrying a manifest, so the manifest must be uploaded last and
+    files that went through before the failure must stay unreachable.
+    """
+    upload = mlflow.log_artifact
+
+    def interrupted(local_path: str, artifact_path: str | None = None) -> None:
+        if Path(local_path).name == "resume.pt":
+            raise OSError("connection reset")
+        upload(local_path, artifact_path)
+
+    def save_epoch(logger: MLflowLogger) -> None:
+        with saving(logger, [], storage="pt") as directory:
+            (directory / "weights.pt").write_bytes(b"weights")
+            (directory / "resume.pt").write_bytes(b"resume")
+
+    monkeypatch.setattr(mlflow, "log_artifact", interrupted)
+    with MLflowLogger(experiment="source") as logger:
+        run_id = mlflow_store.active_run().info.run_id
+        with pytest.raises(OSError, match="connection reset"):
+            save_epoch(logger)
+    remote = mlflow_store.artifacts.download_artifacts(run_id=run_id, dst_path=str(tmp_path / "remote"))
+    assert "manifest.json" not in {path.name for path in Path(remote).rglob("*")}

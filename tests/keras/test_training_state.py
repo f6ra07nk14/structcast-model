@@ -338,6 +338,36 @@ def test_a_state_missing_a_live_variable_is_refused(make_learner: Callable[..., 
         _restore(learner, state)
 
 
+@pytest.mark.parametrize(
+    "corrupt",
+    [lambda value: value.astype("float16"), lambda value: np.concatenate([value, value])],
+    ids=["dtype", "shape"],
+)
+def test_a_value_that_does_not_fit_its_variable_is_refused_before_anything_is_assigned(
+    make_learner: Callable[..., Any], corrupt: Callable[[np.ndarray], np.ndarray]
+) -> None:
+    """Every saved value is checked against its variable before the first one is written.
+
+    The bias is assigned after the kernel, so a restore that checked each value only as it assigned
+    it would refuse the bias with the kernel already overwritten -- or, for a narrower dtype, not
+    refuse it at all and cast it silently. Either way the run would hold half a checkpoint.
+    """
+    state = _saved_state(make_learner())
+    learner = make_learner(seed=7)
+    kernel, bias = learner.models["model"].variables
+    *parents, leaf = bias.path.split("/")
+    branch = state["models"]["model"]
+    for part in parents:
+        branch = branch[part]
+    branch[leaf] = corrupt(branch[leaf])
+    before = np.asarray(keras.ops.convert_to_numpy(kernel.value)).copy()
+
+    with pytest.raises(ValueError, match="Checkpoint shape or dtype differs"):
+        _restore(learner, state)
+
+    np.testing.assert_array_equal(keras.ops.convert_to_numpy(kernel.value), before)
+
+
 def test_missing_optimizer_leaves_live_model_untouched(make_learner: Callable[..., Any]) -> None:
     """Refusing a partial checkpoint must not partially restore the weights."""
     state = _saved_state(make_learner())

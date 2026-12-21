@@ -475,11 +475,12 @@ def test_flax_learner_applies_the_optimizer_pattern_to_the_models_it_owns() -> N
 
 
 def test_flax_learner_never_reads_a_variable_value_or_an_update_result() -> None:
-    """Two cross-version rules of the supported flax range (0.12.6..0.12.9) are pinned here.
+    """Generated code never reads `Variable.value` and never consumes `nnx.Optimizer.update`'s result.
 
-    `Variable.value` is deprecated in favour of `variable[...]`, and `nnx.Optimizer.update` returns
-    `None` on the floor version, so generated code that consumed either would break on one end of
-    the range.
+    The `update` rule was cross-version while the floor was 0.12.6, whose `update` returned `None`.
+    Under the 0.12.8 floor neither rule differs across the supported range: `update` returns the
+    updates from 0.12.7 on, and `Variable.value` warns as deprecated in favour of `variable[...]` in
+    every release from 0.12.6 through 0.12.12.
     """
     script = _learner_script(SEGMENTS_YAML)
 

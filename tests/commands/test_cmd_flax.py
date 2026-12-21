@@ -531,6 +531,53 @@ def test_train_resumes_from_a_saved_training_state(
     assert history[0].value < first.data.metrics["loss"]
 
 
+def _checkpoints(tmp_path: Path) -> dict[int, tuple[Path, dict[str, Any]]]:
+    """Return every published checkpoint directory and its manifest, by the epoch it saved."""
+    return {
+        load_checkpoint(path, orbax=True)["meta"]["epoch"]: (path, json.loads((path / "manifest.json").read_text()))
+        for path in (tmp_path / "mlruns").rglob("checkpoint-*")
+    }
+
+
+def _val_loss(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Return the best record a manifest carries for `val_loss`."""
+    (record,) = (best for best in manifest["bests"] if best["target"] == "val_loss")
+    return record
+
+
+def test_train_records_the_best_of_each_epoch_and_resumes_it(
+    tmp_path: Path, cli_runner: CliRunner, patterns: tuple[str, str]
+) -> None:
+    """Each checkpoint carries the best so far, and a resumed run continues that best instead of restarting it.
+
+    The record of a `--save-criterion` is how the best weights are found later, so the monitors must
+    update before the epoch is saved -- otherwise the record shows the previous epoch, or nothing on the
+    first one -- and it must point at the checkpoint holding that value. A resume that restarted the
+    monitors would forget the saved best on any epoch that does not validate: the resumed run below
+    validates every second epoch, so its one epoch must carry over the saved record unchanged.
+    """
+    _train(cli_runner, patterns, tmp_path, experiment="flax-bests", epochs=2)
+    (run,) = _runs("flax-bests")
+    checkpoints = _checkpoints(tmp_path)
+    _, manifest = checkpoints[1]
+    first = _val_loss(manifest)
+    assert first["value"] == pytest.approx(MlflowClient().get_metric_history(run.info.run_id, "val_loss")[0].value)
+    assert first["reference"] == manifest["reference"]
+
+    state, saved = checkpoints[2]
+    _train(
+        cli_runner,
+        patterns,
+        tmp_path,
+        experiment="flax-bests",
+        epochs=3,
+        extra=["--resume", str(state), "--validation-frequency", "2"],
+    )
+
+    _, resumed = _checkpoints(tmp_path)[3]
+    assert _val_loss(resumed) == _val_loss(saved)
+
+
 def test_train_resumes_the_averaged_shadow_models_the_learner_declares(
     tmp_path: Path, cli_runner: CliRunner, patterns: tuple[str, str]
 ) -> None:

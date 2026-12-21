@@ -411,6 +411,94 @@ def test_the_jax_fsdp_preset_replicates_what_the_devices_do_not_divide(tmp_path:
     assert set(result["variables"].values()) == {"P(None, None)", "P(None,)"}
 
 
+SHARDED_RESUME_SCRIPT = """
+import json, sys
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from shutil import copytree
+import numpy as np
+import keras
+from structcast_model.base_trainer import SimpleDataProvider
+from structcast_model.keras.distributed import KerasDistributedStrategy
+from structcast_model.keras.trainer import (
+    KerasTracker, KerasTrainer, KerasTrainingStateSaver, initial_model, restore_training_state
+)
+from structcast_model.loggers.base import NullLogger
+
+def load(path, name):
+    spec = spec_from_file_location(name, path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+directory, out, preset, rules, devices = sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+strategy = KerasDistributedStrategy(preset=preset, devices=int(devices), rules=json.loads(rules))
+with strategy.activate():
+    keras.utils.set_random_seed(0)
+    model = initial_model(load(directory + "/model.py", "generated_model").Model(), {"x": (4,)})
+    learner = load(directory + "/learner.py", "generated_learner").Learner(model=model)
+strategy.wrap_steps(learner)
+kernel = model.variables[0]
+layout = kernel.value.sharding
+
+class Recorder(NullLogger):
+    def publish_checkpoint(self, directory, reference):
+        copytree(directory, out / "saved")
+
+if not (out / "saved").exists():
+    batch = {"x": np.ones((2, 4), "float32"), "y": np.zeros((2, 2), "float32")}
+    KerasTrainer(
+        learner=learner,
+        tracker=KerasTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[batch]),
+        callbacks=[KerasTrainingStateSaver(logger=Recorder(), strategy=strategy)],
+    ).fit(epochs=1)
+else:
+    restore_training_state(
+        resume=str(out / "saved"), strategy=strategy, models=learner.models, learner=learner, start_epoch=1,
+        logger=NullLogger(),
+    )
+print(json.dumps({
+    "format": json.loads((out / "saved" / "manifest.json").read_text())["format"],
+    "kernel": np.asarray(keras.ops.convert_to_numpy(kernel.value)).tolist(),
+    "layout": kernel.value.sharding == layout,
+}))
+"""
+
+
+@pytest.mark.parametrize(
+    ("preset", "rules"), [("fsdp", None), ("tp", [["kernel", "column"], ["bias", "column"]])], ids=["fsdp", "tp"]
+)
+def test_a_sharded_jax_run_checkpoints_through_orbax_and_resumes_onto_its_layout(
+    preset: str, rules: list[list[str]] | None, tmp_path: Path, generated: Path
+) -> None:
+    """Both sharding presets keep their arrays native: an Orbax checkpoint, restored against the live layout.
+
+    A host archive would gather every shard onto one host to write it, which is what sharding a
+    model is meant to avoid, so `tp` has to take the Orbax path exactly as `fsdp` does. The resume is
+    a fresh process with a single device, as a run continued on a smaller machine is: the saved
+    shardings name devices it does not have, so only a restore read against the layout of the
+    variables this run built puts the arrays anywhere at all. Both halves go through the saver and
+    the resume the training command uses.
+    """
+    arguments = [str(generated), str(tmp_path / "run"), preset, json.dumps(rules)]
+    (tmp_path / "run").mkdir()
+
+    saved = _run(SHARDED_RESUME_SCRIPT, tmp_path, *arguments, "2", **JAX_DEVICES)
+    resumed = _run(
+        SHARDED_RESUME_SCRIPT,
+        tmp_path,
+        *arguments,
+        "1",
+        backend="jax",
+        XLA_FLAGS="--xla_force_host_platform_device_count=1",
+    )
+
+    assert saved["format"] == "orbax"
+    assert resumed["layout"]
+    assert resumed["kernel"] == saved["kernel"]
+
+
 # ---------------------------------------------------------------------------
 # TensorFlow: MirroredStrategy, in a subprocess owning its logical devices
 # ---------------------------------------------------------------------------
@@ -811,7 +899,7 @@ def test_the_mirrored_path_refuses_a_learner_exposing_no_flow_functions() -> Non
 
 
 TORCH_SCRIPT = """
-import json, sys
+import json, sys, time
 from importlib.util import module_from_spec, spec_from_file_location
 import numpy as np
 import torch
@@ -887,6 +975,16 @@ def checkpoint(strategy, learner, x, y, out):
         def download_checkpoint(self, reference, directory):
             return copytree(target, directory / "fetched")
 
+    # Count this rank's writes: they land in rank 0's staging directory, where a second writer races it.
+    saver_globals = KerasTrainingStateSaver.on_epoch_end.__globals__
+    save = saver_globals["save_checkpoint"]
+    writes = []
+
+    def counted(*args, **kwargs):
+        writes.append(True)
+        return save(*args, **kwargs)
+
+    saver_globals["save_checkpoint"] = counted
     recorder = Recorder() if strategy.is_main else NullLogger()
     saver = KerasTrainingStateSaver(logger=recorder, strategy=strategy)
     saver.on_epoch_end(KerasTrainer(
@@ -897,11 +995,22 @@ def checkpoint(strategy, learner, x, y, out):
     ))
     before = kernel_of(learner.models["model"])
     learner.models["model"].variables[0].assign(np.zeros_like(before))
+    if not strategy.is_main:
+        # This rank reads the shared download a second after rank 0 has, as a slower rank does: only
+        # the barrier keeps rank 0 from removing the download before this rank has read it.
+        share = strategy.primary
+
+        def late(action):
+            result = share(action)
+            time.sleep(1)
+            return result
+
+        strategy.primary = late
     restore_training_state(
         resume="download", strategy=strategy, models=learner.models, learner=learner, start_epoch=1, logger=recorder
     )
     assert kernel_of(learner.models["model"]) == before
-    return load_checkpoint(target, orbax=strategy.sharded)
+    return load_checkpoint(target, orbax=strategy.sharded), len(writes), kernel_of(learner.models["model"])
 
 # Reads one variable back out of a saved state, which nests it under the segments of its path.
 def saved(state, variable):
@@ -928,11 +1037,14 @@ def worker(rank, directory, out):
     loss = learner.training_step(x=X[half], y=Y[half])["loss"]
     norm(keras.ops.convert_to_tensor(X[half]), training=True)
     before = np.asarray(keras.ops.convert_to_numpy(norm.moving_mean.value)).tolist()
-    state = checkpoint(strategy, learner, X[half], Y[half], out)
+    state, writes, restored = checkpoint(strategy, learner, X[half], Y[half], out)
     payload = report(model, norm, loss)
     payload.update(kernels)
     payload["moving_mean_before"] = before
     payload["saved_moving_mean"] = saved(state["models"]["norm"], norm.moving_mean)
+    payload["saved_kernel"] = saved(state["models"]["model"], model.variables[0])
+    payload["writes"] = writes
+    payload["restored_kernel"] = restored
     torch.save(payload, out + "/rank" + str(rank) + ".pt")
 
 if __name__ == "__main__":
@@ -1013,6 +1125,29 @@ def test_the_torch_dp_preset_reconciles_the_normalization_statistics_when_a_stat
     assert rank0["saved_moving_mean"] == pytest.approx(expected, rel=1e-6)
 
 
+def test_the_torch_dp_preset_writes_each_checkpoint_from_rank_zero_alone(torch_ranks: dict[str, Any]) -> None:
+    """Every rank holds the same state, so one writer is enough and a second one only races it.
+
+    The ranks share rank 0's staging directory, so a peer writing as well would write the same files
+    at the same time as rank 0, and the publication that follows could read a half-written archive.
+    """
+    rank0, rank1 = torch_ranks["ranks"]
+
+    assert [rank0["writes"], rank1["writes"]] == [1, 0]
+
+
+def test_the_torch_dp_preset_keeps_the_download_until_every_rank_has_restored(torch_ranks: dict[str, Any]) -> None:
+    """One rank downloads the state and every rank reads that copy, so it must outlive the slowest reader.
+
+    Rank 1 reads the download a second after rank 0 here. Without a barrier between the restore and
+    the cleanup, rank 0 removes the download while rank 1 still has to read it, and rank 1 fails
+    with a missing file -- which happens on a real run whenever one rank is slower than another.
+    """
+    rank0, rank1 = torch_ranks["ranks"]
+
+    assert rank1["restored_kernel"] == rank0["restored_kernel"] == rank0["saved_kernel"]
+
+
 def test_tensorflow_resume_preserves_replica_local_statistics(tmp_path: Path) -> None:
     """The primary replica supplies inference weights, while resume needs both running means."""
     result = _run(
@@ -1048,3 +1183,104 @@ print(json.dumps({"means": [float(v.numpy()[0]) for v in norm.moving_mean.value.
         backend="tensorflow",
     )
     assert result["means"] == [1.0, 2.0]
+
+
+def test_tensorflow_dp_state_is_refused_on_another_replica_count(tmp_path: Path) -> None:
+    """Replica-local statistics belong to the topology that wrote them, so another one is refused.
+
+    Two replicas whose normalization statistics diverged cannot be folded onto one replica without
+    dropping one of them, and nothing in the state says which one the resumed run should keep. The
+    run resuming here has its own model built the same way on one device, so every variable lines up
+    and only the replica count is wrong; the refusal comes before anything is assigned.
+    """
+    result = _run(
+        """
+import json
+import tensorflow as tf
+tf.config.set_logical_device_configuration(
+    tf.config.list_physical_devices("CPU")[0], [tf.config.LogicalDeviceConfiguration()] * 2
+)
+import keras
+from structcast_model.keras.distributed import KerasDistributedStrategy
+
+def build():
+    return keras.Sequential([keras.Input((1,)), keras.layers.BatchNormalization(momentum=0.)])
+
+strategy = KerasDistributedStrategy(preset="dp")
+with strategy.activate():
+    model = build()
+
+def step():
+    rank = tf.distribute.get_replica_context().replica_id_in_sync_group
+    return model(tf.ones((2, 1)) * tf.cast(rank + 1, tf.float32), training=True)
+
+strategy._mirrored.run(step)
+state = strategy.state_dict({"model": model})
+# A fresh process would number the layers from scratch, which is what lines the paths up.
+keras.backend.clear_session()
+single = build()
+try:
+    KerasDistributedStrategy().load_state_dict({"model": single}, {}, None, state)
+    error = ""
+except ValueError as refusal:
+    error = str(refusal)
+print(json.dumps({"error": error, "mean": float(single.layers[0].moving_mean.numpy()[0])}))
+""",
+        tmp_path,
+        backend="tensorflow",
+    )
+
+    assert "requires the saved replica count" in result["error"]
+    assert result["mean"] == 0.0
+
+
+def test_tensorflow_replica_count_change_is_refused_without_replica_local_state(tmp_path: Path) -> None:
+    """A dp replica count is part of the topology, so changing it on resume is refused.
+
+    A Dense-only model has no replica-local entries, so its values would load on any replica count.
+    The refusal must still happen: moving between dp and single changes the topology. It happens
+    before anything is assigned, so the resumed kernel keeps its initial value in either direction.
+    """
+    result = _run(
+        """
+import json
+import tensorflow as tf
+tf.config.set_logical_device_configuration(
+    tf.config.list_physical_devices("CPU")[0], [tf.config.LogicalDeviceConfiguration()] * 2
+)
+import keras
+from structcast_model.keras.distributed import KerasDistributedStrategy
+
+def build():
+    return keras.Sequential([keras.Input((1,)), keras.layers.Dense(1, kernel_initializer="ones")])
+
+def resume(saver, loader):
+    keras.backend.clear_session()
+    with saver.activate():
+        model = build()
+    model.layers[0].kernel.assign([[5.0]])
+    state = saver.state_dict({"model": model})
+    # A fresh process would number the layers from scratch, which is what lines the paths up.
+    keras.backend.clear_session()
+    with loader.activate():
+        resumed = build()
+    try:
+        loader.load_state_dict({"model": resumed}, {}, None, state)
+        error = ""
+    except ValueError as refusal:
+        error = str(refusal)
+    kernel = float(resumed.layers[0].kernel.numpy()[0][0])
+    return {"replica_local": "replicas" in state, "error": error, "kernel": kernel}
+
+dp_to_single = resume(KerasDistributedStrategy(preset="dp"), KerasDistributedStrategy())
+single_to_dp = resume(KerasDistributedStrategy(), KerasDistributedStrategy(preset="dp"))
+print(json.dumps({"dp_to_single": dp_to_single, "single_to_dp": single_to_dp}))
+""",
+        tmp_path,
+        backend="tensorflow",
+    )
+
+    for direction in result.values():
+        assert not direction["replica_local"]
+        assert "requires the saved replica count" in direction["error"]
+        assert direction["kernel"] == 1.0
