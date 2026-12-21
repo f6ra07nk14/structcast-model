@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     import numpy as np
     import tensorflow as tf
 
+    from structcast_model.torch import distributed as torch_distributed
     import torch
     import torch.distributed as dist
 else:
@@ -48,6 +49,7 @@ else:
     tf = LazyModuleImporter("tensorflow")
     torch = LazyModuleImporter("torch")
     dist = LazyModuleImporter("torch.distributed")
+    torch_distributed = LazyModuleImporter("structcast_model.torch.distributed")
 
 _T = TypeVar("_T")
 _Step = Callable[..., dict[str, Any]]
@@ -269,6 +271,15 @@ class KerasDistributedStrategy:
     def world_size(self) -> int:
         """How many processes take part in the run; always 1 outside a torch process group."""
         return self._world_size
+
+    def primary(self, action: Callable[[], _T]) -> _T:
+        """Share a single action across Torch processes or execute it locally."""
+        return torch_distributed.primary(action) if self.world_size > 1 else action()
+
+    def barrier(self) -> None:
+        """Wait for peers only when Torch uses multiple processes."""
+        if self.world_size > 1:
+            torch_distributed.barrier()
 
     @property
     def is_main(self) -> bool:

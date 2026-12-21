@@ -1343,3 +1343,31 @@ def _host_rng_worker(rank: int, rendezvous: str) -> None:
 def test_sharded_initializer_rejects_host_rng_and_restores_training_streams(tmp_path: Path) -> None:
     """Host-generated values passed to fill_ bypass Torch's random operator dispatch."""
     torch.multiprocessing.spawn(_host_rng_worker, args=((tmp_path / "group").as_uri(),), nprocs=2)
+
+
+def _checkpoint_worker(rank: int, rendezvous: str, directory: Path) -> None:
+    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        strategy = TensorParallelStrategy(device="cpu", parallel_modules=_PLAN)
+        assert strategy.data_rank == 0
+
+        def publish() -> str:
+            (directory / f"writer-{rank}").touch()
+            return f"checkpoint-{rank}"
+
+        assert strategy.primary(publish) == "checkpoint-0"
+        strategy.barrier()
+        assert list(directory.glob("writer-*")) == [directory / "writer-0"]
+
+        def fail() -> None:
+            raise OSError(f"upload failed on rank {rank}")
+
+        with pytest.raises(RuntimeError, match="OSError: upload failed on rank 0"):
+            strategy.primary(fail)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_tensor_parallel_checkpoint_uses_one_global_writer_and_shares_failures(tmp_path: Path) -> None:
+    """Tensor parallel peers have the same data rank but must publish only once."""
+    torch.multiprocessing.spawn(_checkpoint_worker, args=((tmp_path / "group").as_uri(), tmp_path), nprocs=2)

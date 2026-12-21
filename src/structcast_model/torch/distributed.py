@@ -22,20 +22,28 @@ import pickle
 import random
 import re
 from types import ModuleType
-from typing import Any, Literal, ParamSpec, TypeGuard, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeGuard, TypeVar, cast, overload
 
 import numpy as np
 from structcast.utils.lazy_import import try_import
-from timm.layers import convert_sync_batchnorm
-from timm.utils.distributed import init_distributed_device_so, is_distributed_env, world_info_from_env
 from torch.distributed.tensor import DTensor
 from torch.nn.modules.batchnorm import _BatchNorm
 from torch.optim.swa_utils import AveragedModel, get_swa_multi_avg_fn
 from torch.utils._python_dispatch import TorchDispatchMode
 from typing_extensions import Protocol, runtime_checkable
 
+from structcast_model.checkpoints import CheckpointStrategy
 from structcast_model.torch.utils import get_torch_device, get_torch_device_type
 import torch
+
+if TYPE_CHECKING:
+    from timm import layers as timm_layers
+    from timm.utils import distributed as timm_distributed
+else:
+    from structcast.utils.lazy_import import LazyModuleImporter
+
+    timm_layers = LazyModuleImporter("timm.layers")
+    timm_distributed = LazyModuleImporter("timm.utils.distributed")
 
 logger = getLogger(__name__)
 
@@ -118,11 +126,11 @@ def initial_distributed_env(
         If return_dict is False, returns a tuple of (device, global_rank, local_rank, world_size, distributed).
         If return_dict is True, returns a dictionary with device, global_rank, local_rank, world_size, distributed keys.
     """
-    if is_distributed_env() and torch.distributed.is_initialized():
+    if timm_distributed.is_distributed_env() and torch.distributed.is_initialized():
         if "SLURM_PROCID" in os.environ:
-            local_rank, global_rank, world_size = world_info_from_env()
+            local_rank, global_rank, world_size = timm_distributed.world_info_from_env()
         else:
-            local_rank, _, _ = world_info_from_env()
+            local_rank, _, _ = timm_distributed.world_info_from_env()
             world_size = torch.distributed.get_world_size()
             global_rank = torch.distributed.get_rank()
         device_type = get_torch_device_type(device)
@@ -135,7 +143,9 @@ def initial_distributed_env(
         }
     else:
         device = get_torch_device(device)
-        result = init_distributed_device_so(device=device, dist_backend=dist_backend, dist_url=dist_url)
+        result = timm_distributed.init_distributed_device_so(
+            device=device, dist_backend=dist_backend, dist_url=dist_url
+        )
     if return_dict:
         return result
     return result["device"], result["global_rank"], result["local_rank"], result["world_size"], result["distributed"]
@@ -223,7 +233,7 @@ def split_mixed_param_groups(optimizer: _HasParamGroups) -> None:
 
 
 @runtime_checkable
-class DistributedStrategy(Protocol):
+class DistributedStrategy(CheckpointStrategy, Protocol):
     """Protocol for the strategy owning the distributed lifecycle of a training run.
 
     The learner creates any averages, then calls ``prepare`` before constructing optimizers
@@ -765,6 +775,13 @@ class SingleDeviceStrategy(_PreparationMixin, _StateDictMixin):
     local_rank: int = 0
     """Local rank; unused on a single device, accepted for a uniform constructor."""
 
+    def primary(self, action: Callable[[], _R]) -> _R:
+        """Execute the action locally."""
+        return action()
+
+    def barrier(self) -> None:
+        """A single device has no peers to wait for."""
+
     @property
     def data_rank(self) -> int:
         """The only slice there is."""
@@ -783,6 +800,28 @@ class SingleDeviceStrategy(_PreparationMixin, _StateDictMixin):
         """Nothing to synchronize on a single device."""
 
 
+def primary(action: Callable[[], _R]) -> _R:
+    """Run an action on global rank zero and share its small result or error with all ranks."""
+    if not torch.distributed.is_initialized():
+        return action()
+    message: list[Any] = [None, None]
+    if torch.distributed.get_rank() == 0:
+        try:
+            message[0] = action()
+        except Exception as exc:
+            message[1] = f"{type(exc).__name__}: {exc}"
+    torch.distributed.broadcast_object_list(message, src=0)
+    if message[1] is not None:
+        raise RuntimeError(message[1])
+    return message[0]
+
+
+def barrier() -> None:
+    """Wait for all ranks in the active process group."""
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
+
+
 class _MultiRankMixin:
     """Behavior shared by the strategies that train across ranks.
 
@@ -791,6 +830,8 @@ class _MultiRankMixin:
     instantiated, since the strategy's constructor arguments come from its result).
     """
 
+    primary = staticmethod(primary)
+    barrier = staticmethod(barrier)
     initial_distributed_env = staticmethod(initial_distributed_env)
 
     _broadcast_on_load = True
@@ -850,7 +891,7 @@ def _convert_module_sync_batchnorm(module: torch.nn.Module, converted: dict[int,
         return converted[id(module)]
     result = module
     if isinstance(module, _BatchNorm) and not isinstance(module, torch.nn.SyncBatchNorm):
-        result = convert_sync_batchnorm(module)
+        result = timm_layers.convert_sync_batchnorm(module)
     converted[id(module)] = result
     if result is module and not isinstance(module, torch.nn.SyncBatchNorm):
         for name, child in module._modules.items():
@@ -1374,8 +1415,10 @@ __all__ = [
     "FullyShardedTensorParallelStrategy",
     "SingleDeviceStrategy",
     "TensorParallelStrategy",
+    "barrier",
     "initial_distributed_env",
     "matched_shard_modules",
+    "primary",
     "split_mixed_param_groups",
     "sync_gate",
 ]

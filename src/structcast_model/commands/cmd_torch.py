@@ -34,9 +34,9 @@ if TYPE_CHECKING:
     import numpy as np
     import ptflops
     from structcast.core import instantiator
-    from torch.distributed.checkpoint import format_utils
 
     from structcast_model.builders import torch as torch_builder
+    from structcast_model.torch import checkpoints as torch_checkpoints
     import torch
 else:
     from structcast.utils.lazy_import import LazyModuleImporter
@@ -47,7 +47,7 @@ else:
     instantiator = LazyModuleImporter("structcast.core.instantiator")
     torch_builder = LazyModuleImporter("structcast_model.builders.torch")
     torch = LazyModuleImporter("torch")
-    format_utils = LazyModuleImporter("torch.distributed.checkpoint.format_utils")
+    torch_checkpoints = LazyModuleImporter("structcast_model.torch.checkpoints")
 
 
 app = Typer(no_args_is_help=True)
@@ -371,7 +371,7 @@ def export(source: Path = scm_args.checkpoint_source, destination: Path = scm_ar
         raise FileExistsError(destination)
     with loading(scm_loggers.NullLogger(), str(source), (), formats=("pt", "dcp")) as (path, storage):
         if storage == "dcp":
-            format_utils.dcp_to_torch_save(path / "weights", destination)
+            torch_checkpoints.export_weights(path, destination)
         else:
             copyfile(path / "weights.pt", destination)
 

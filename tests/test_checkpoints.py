@@ -1,9 +1,10 @@
 """Epoch publication and history across runs."""
 
+from collections.abc import Callable
 import json
 from pathlib import Path
 from shutil import copytree
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 
@@ -11,6 +12,8 @@ from structcast_model.base_trainer import BestCriterion
 from structcast_model.checkpoints import loading, saving
 from structcast_model.loggers.base import NullLogger
 from tests.fakes import SteppedInfo
+
+_T = TypeVar("_T")
 
 
 class LocalRun(NullLogger):
@@ -73,7 +76,7 @@ def test_failed_save_never_publishes_a_manifest(tmp_path: Path) -> None:
     with pytest.raises(OSError, match="write failed"), saving(LocalRun(tmp_path), [], storage="pt") as path:
         raise OSError("write failed")
     assert not list(tmp_path.iterdir())
-    assert not (path / "manifest.json").exists()
+    assert not path.exists()
 
 
 def test_reading_uses_the_published_format_even_with_stale_shards(tmp_path: Path) -> None:
@@ -88,3 +91,56 @@ def test_reading_uses_the_published_format_even_with_stale_shards(tmp_path: Path
         assert storage == "pt"
     with pytest.raises(ValueError, match="format"), loading(logger, str(checkpoint), [], formats=("orbax",)):
         pytest.fail("Reject incompatible checkpoint formats before restoring state.")
+
+
+def test_strategy_coordinates_publication_and_remote_cleanup(tmp_path: Path) -> None:
+    """Publish after all writers finish and delete the download only after all readers finish."""
+    events: list[str] = []
+
+    class Strategy:
+        def primary(self, action: Callable[[], _T]) -> _T:
+            events.append("primary")
+            return action()
+
+        def barrier(self) -> None:
+            events.append("barrier")
+
+    class RemoteRun(LocalRun):
+        def download_checkpoint(self, reference: str, directory: Path) -> Path:
+            return copytree(self.root / reference, directory / "download")
+
+    strategy = Strategy()
+    logger = RemoteRun(tmp_path)
+    with saving(logger, [], storage="pt", strategy=strategy) as path:
+        events.append("write")
+        (path / "resume.pt").touch()
+        (path / "weights.pt").touch()
+    assert events == ["primary", "write", "barrier", "primary"]
+    assert not path.exists()
+    (checkpoint,) = tmp_path.iterdir()
+    events.clear()
+    with loading(logger, checkpoint.name, [], formats=("pt",), strategy=strategy) as (download, _):
+        events.append("read")
+        assert download.is_dir()
+    assert events == ["primary", "read", "barrier", "primary"]
+    assert not download.parent.exists()
+    events.clear()
+    with loading(logger, str(checkpoint), [], formats=("pt",), strategy=strategy) as (local, _):
+        assert local == checkpoint
+    assert events == ["primary"]
+    assert local.is_dir()
+
+
+def test_failed_download_removes_partial_files() -> None:
+    """An interrupted download must not leave shards in temporary storage."""
+    staging: list[Path] = []
+
+    class InterruptedRun(NullLogger):
+        def download_checkpoint(self, reference: str, directory: Path) -> Path:
+            staging.append(directory)
+            (directory / "partial").touch()
+            raise OSError("download interrupted")
+
+    with pytest.raises(OSError, match="download interrupted"), loading(InterruptedRun(), "remote", [], formats=("pt",)):
+        pytest.fail("An incomplete download must never reach the reader.")
+    assert not staging[0].exists()

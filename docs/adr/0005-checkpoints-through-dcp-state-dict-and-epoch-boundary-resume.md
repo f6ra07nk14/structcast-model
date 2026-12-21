@@ -2,6 +2,12 @@
 
 > **Amendment, 2026-12-21.** On one node, FSDP2, TP and their combination default to DCP for weights and resume data. Single and DDP default to full files. The training flag selects the writer and the manifest selects the reader. Separate scheduler metadata from native optimizer state. Export assembles inference weights offline, excluding EMA counters.
 
+> **Amendment, 2026-12-21.** The shared checkpoint context managers use the active strategy for
+> primary actions and barriers. Torch and Keras Torch share global process-group coordination
+> because a tensor-parallel data rank can identify multiple writers. Torch checkpoint I/O owns
+> serialization, including deferred gradients and scalers. The trainer schedules it. This keeps
+> framework imports out of the shared lifecycle and avoids a separate coordinator object.
+
 This ADR records how training state is produced, written, and loaded back, replacing the hand-rolled
 `_get_state_dict` / `_unwrap_ddp` pair and adding the resume path that never existed (nothing in the
 package ever read `training_state` back; `--start-epoch` only offset the loop counter).

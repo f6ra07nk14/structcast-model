@@ -95,6 +95,11 @@ A Logger transfers complete artifacts. A strategy provides the target layout for
 The weights and complementary data needed to resume at an epoch boundary, including optimizer and
 scaler state, counters and the target, direction, value and step of every best criterion.
 
+**Checkpoint strategy**:
+The operations that run a shared filesystem or logger action once and synchronize participating
+processes. The checkpoint lifecycle owns staging, publication and best records. Framework code
+owns tensor serialization and restoration.
+
 **Checkpoint manifest**:
 The completion record for a saved epoch. It identifies weights and resume data and preserves the
 source run and immutable location of each saved best. Multiple criteria can reference the same weights.

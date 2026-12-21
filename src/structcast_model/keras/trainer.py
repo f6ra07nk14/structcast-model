@@ -13,7 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 import keras
 from structcast_model.base_trainer import BaseInfo, BaseTrainer, BestCriterion, DatasetLike, Learner
 from structcast_model.builders.schema import TensorSpec, TensorSpecTree
-from structcast_model.checkpoints import loading, primary, saving
+from structcast_model.checkpoints import loading, saving
 from structcast_model.keras.adapters import ema_pairs, swap_ema_weights
 from structcast_model.keras.distributed import KerasDistributedStrategy
 from structcast_model.loggers.base import Logger
@@ -298,10 +298,7 @@ def restore_training_state(
     Raises:
         ValueError: If the state was saved on another Keras backend.
     """
-    with loading(logger, resume, bests, formats=("npz", "orbax"), distributed=strategy.world_size > 1) as (
-        directory,
-        storage,
-    ):
+    with loading(logger, resume, bests, formats=("npz", "orbax"), strategy=strategy) as (directory, storage):
         target = None
         if storage == "orbax" and keras.backend.backend() == "jax":
             target = strategy.state_dict(models, learner.optimizers, native=True)
@@ -386,11 +383,10 @@ class KerasTrainingStateSaver:
         }
         if paths:
             states["meta"]["ema_pairs"] = paths
-        distributed = self.strategy.world_size > 1
         with saving(
-            self.logger, self.bests, storage="orbax" if self.strategy.sharded else "npz", distributed=distributed
+            self.logger, self.bests, storage="orbax" if self.strategy.sharded else "npz", strategy=self.strategy
         ) as directory:
-            primary(distributed, lambda: save_checkpoint(directory, states, orbax=self.strategy.sharded))
+            self.strategy.primary(lambda: save_checkpoint(directory, states, orbax=self.strategy.sharded))
 
 
 def _ema_paths(
