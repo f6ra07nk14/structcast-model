@@ -243,7 +243,11 @@ def restore_training_state(
     is_main: bool = True,
     bests: Sequence[TorchBestCriterion] = (),
 ) -> int:
-    """Download a completed checkpoint once, restore all ranks and return the next epoch."""
+    """Restore a freshly constructed learner on all ranks and return the next epoch.
+
+    Each rank starts a new accumulation window. Use fresh FSDP modules so that no
+    unsynchronized gradients from an earlier backward survive in the process.
+    """
     with checkpoints.loading(logger, resume, bests, formats=("pt", "dcp"), strategy=strategy) as (path, storage):
         meta = load_checkpoint(path, storage == "dcp", strategy, models, learner)
     learner.restore_counters(int(meta["step"]), int(meta["update"]))

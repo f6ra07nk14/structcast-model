@@ -686,8 +686,10 @@ def test_two_improvements_share_one_weights_snapshot(tmp_path: Path) -> None:
 @pytest.mark.parametrize("dcp", [False, True])
 @pytest.mark.parametrize("updates", [0, 1])
 @pytest.mark.parametrize("optimizer", [torch.optim.AdamW, torch.optim.SGD])
-def test_resume_mid_window_keeps_the_next_update(tmp_path: Path, dcp: bool, updates: int, optimizer: Any) -> None:
-    """Three pending microbatches must contribute exactly once to the first update after restore."""
+def test_resume_mid_window_discards_unfinished_gradients(
+    tmp_path: Path, dcp: bool, updates: int, optimizer: Any
+) -> None:
+    """Saving keeps live gradients while a restart uses only new batches for the next update."""
 
     def build() -> Any:
         model = torch.nn.Linear(2, 1)
@@ -716,23 +718,31 @@ def test_resume_mid_window_keeps_the_next_update(tmp_path: Path, dcp: bool, upda
     trainer.epoch = 1
     recorder = _RecordingLogger(tmp_path / "checkpoint")
     strategy = SingleDeviceStrategy(device="cpu")
+    pending = [p.grad.clone() for p in learner.models["model"].parameters()]
     TrainingStateSaver(logger=recorder, strategy=strategy, dcp=dcp).on_epoch_end(trainer)
+    assert not list(recorder.path.glob("gradients-*.pt"))
+    torch.testing.assert_close([p.grad for p in learner.models["model"].parameters()], pending)
     if updates == 0:
         assert not learner.optimizers["opt"].state
     fresh = build()
+    microstep(fresh, 1)
     restore_training_state(
         resume=str(recorder.path), strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=recorder
     )
+    assert (fresh.steps, fresh.updates) == (updates * 4 + 3, updates)
+    assert all(p.grad is None for p in fresh.models["model"].parameters())
+    learner.optimizers["opt"].zero_grad()
     for item in (learner, fresh):
-        microstep(item, 4)
+        for index in range(1, 5):
+            microstep(item, index)
     torch.testing.assert_close(fresh.models["model"].state_dict(), learner.models["model"].state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(
         fresh.optimizers["opt"].state_dict()["state"], learner.optimizers["opt"].state_dict()["state"], rtol=0, atol=0
     )
 
 
-def test_hidden_fsdp_accumulation_rejects_unsafe_resume(tmp_path: Path, single_process_gloo: None) -> None:
-    """FSDP casts deferred gradients into internal storage when the reduction dtype differs."""
+def test_hidden_fsdp_accumulation_restarts_with_a_fresh_window(tmp_path: Path, single_process_gloo: None) -> None:
+    """FSDP retains hidden gradients during training and a fresh learner starts without them."""
     strategy = FullyShardedDataParallelStrategy(
         device="cpu", mp_policy={"param_dtype": "bfloat16", "reduce_dtype": "float32"}
     )
@@ -751,7 +761,20 @@ def test_hidden_fsdp_accumulation_rejects_unsafe_resume(tmp_path: Path, single_p
     recorder = _RecordingLogger(tmp_path / "checkpoint")
     TrainingStateSaver(logger=recorder, strategy=strategy).on_epoch_end(info)
     assert (recorder.path / "weights" / ".metadata").exists()
-    with pytest.raises(ValueError, match="pending FSDP gradients"):
-        restore_training_state(
-            resume=str(recorder.path), strategy=strategy, models=models, learner=learner, start_epoch=1, logger=recorder
-        )
+    assert not list(recorder.path.glob("gradients-*.pt"))
+    strategy.resume = True
+    with torch.device("meta"):
+        module = torch.nn.Linear(2, 1)
+    restored = strategy.prepare({"model": module}, {})
+    fresh = _StubLearner(models=restored, optimizers={"opt": torch.optim.SGD(restored["model"].parameters(), lr=0.1)})
+    restore_training_state(
+        resume=str(recorder.path), strategy=strategy, models=restored, learner=fresh, start_epoch=1, logger=recorder
+    )
+    assert (fresh.steps, fresh.updates) == (1, 0)
+    for current, expected in ((model, 2.0), (restored["model"], 1.0)):
+        sync_gate(current, True)
+        current(torch.ones(1, 2)).sum().backward()
+        for parameter in current.parameters():
+            assert isinstance(parameter.grad, torch.distributed.tensor.DTensor)
+            gradient = parameter.grad.to_local()
+            torch.testing.assert_close(gradient, torch.full_like(gradient, expected))

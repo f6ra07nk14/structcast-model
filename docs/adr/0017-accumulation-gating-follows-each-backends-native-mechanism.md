@@ -1,5 +1,9 @@
 # Accumulation gating follows each backend's native mechanism
 
+> **Amendment, 2026-12-21.** The Torch update gate uses `(steps - accumulation_start) % k == 0`.
+> The starting step is zero on a new run and the restored step on resume. Epoch boundaries
+> leave this value unchanged.
+
 > **Superseded in part by ADR-0018.** The "`update()` keeps its pre-step position" clause below and
 > the rejection of the post-hoc read-back considered option are replaced by the learner-owned
 > retrospective counters of ADR-0018. The per-backend window mechanisms stand.
@@ -9,12 +13,12 @@
 > the flax half of the "one learner, one window" validation are replaced by in-step /
 > public-property detection on the first optimizer.
 
-> **Amended: the torch gate is `steps % k`.** The `(step + 1) % k` formula below was written for a
+> **Earlier correction to the Torch gate.** The `(step + 1) % k` formula below was written for a
 > counter read before its increment. Once the learner owned its counters (ADR-0018) the step
 > incremented first and the gate kept `+ 1`, so every window closed one call early: with `k = 4` the
-> applies landed on calls 3, 7, 11. The generated gate now reads `self._steps % k == 0` after the
-> increment, so the apply, `zero_grad`, the EMA update and the DDP / FSDP2 sync flag land on calls
-> `k`, `2k`, ... as on flax and keras, and a checkpoint restored by `restore_counters` keeps its phase.
+> applies landed on calls 3, 7, 11. The generated gate then read `self._steps % k == 0` after the
+> increment. This aligned the apply, `zero_grad`, EMA and DDP / FSDP2 synchronization on calls
+> `k`, `2k` and subsequent multiples. Restarts now count those calls from the restored step.
 
 `ACCUMULATE_GRADIENTS` was a shared schema field on `UserDefinedLearner`, on the theory that gradient
 accumulation is portable (ADR-0012). Practice disagreed per backend: torch derives a host-side

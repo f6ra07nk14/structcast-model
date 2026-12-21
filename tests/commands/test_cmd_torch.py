@@ -924,17 +924,11 @@ def _load_generated(path: pathlib.Path, name: str) -> Any:
 
 
 def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_path: pathlib.Path) -> None:
-    """Resuming must seed the generated learner's counters so the accumulation cadence continues.
-
-    With `ACCUMULATE_GRADIENTS: 3` the gate lands the updates on steps 3, 6, 9, ...: after four
-    steps the counts read (4, 1) and the next window closes on step 6. A resume that restored the
-    weights but left the counters at zero would read (0, 0) and apply on the third step after it,
-    three steps late.
-    """
+    """Resume preserves global counts and waits four new batches before the next update."""
     generated = tmp_path / "generated"
     TorchBuilder.from_path(LINEAR_CFG)()(generated / "model.py")
     TorchLearnerBuilder.from_path(str(FIXTURES_DIR / "cfg" / "torch" / "LinearLearner.yaml"))(
-        parameters={"DEFAULT": {"accumulate_gradients": 3}}
+        parameters={"DEFAULT": {"accumulate_gradients": 4}}
     )(generated / "learner.py")
     model_type = _load_generated(generated / "model.py", "generated_model").Model
     learner_type = _load_generated(generated / "learner.py", "generated_learner").Learner
@@ -952,9 +946,9 @@ def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_pa
     }
     strategy = SingleDeviceStrategy(device="cpu")
     trained = _build(0)
-    for _ in range(4):
+    for _ in range(6):
         trained.training_step(**batch)
-    assert (trained.steps, trained.updates) == (4, 1)
+    assert (trained.steps, trained.updates) == (6, 1)
     states = strategy.state_dict(dict(trained.models), trained.optimizers, trained.optimizer_models)
     states["grad_scalers"] = {}
     states["meta"] = {"epoch": 1, "step": trained.steps, "update": trained.updates}
@@ -976,11 +970,12 @@ def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_pa
     )
 
     assert epoch == 2
-    assert (resumed.steps, resumed.updates) == (4, 1)
+    assert (resumed.steps, resumed.updates) == (6, 1)
+    for step in range(7, 10):
+        resumed.training_step(**batch)
+        assert (resumed.steps, resumed.updates, resumed.has_updated) == (step, 1, False)
     resumed.training_step(**batch)
-    assert (resumed.steps, resumed.updates, resumed.has_updated) == (5, 1, False)
-    resumed.training_step(**batch)
-    assert (resumed.steps, resumed.updates, resumed.has_updated) == (6, 2, True)
+    assert (resumed.steps, resumed.updates, resumed.has_updated) == (10, 2, True)
 
 
 def test_train_ci_mode_with_learner_outputs_fallback(tmp_path: pathlib.Path) -> None:

@@ -360,7 +360,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
             available |= set(info["stores"])
         binds = [
             "self._steps += 1",
-            f"__need_update__ = self._steps % {self.accumulate_gradients} == 0"
+            f"__need_update__ = (self._steps - self._accumulation_start) % {self.accumulate_gradients} == 0"
             if self.accumulate_gradients
             else "__need_update__ = True",
         ] + [f"{n} = self.{n}" for n in used]
@@ -488,10 +488,10 @@ class {self.classname}:
     rebinds each attribute to its compiled wrapper, so backward, clipping and stepping stay eager here.
     `training_step` runs backward every call -- dividing the loss by the accumulation divisor inside the
     backward expression -- and gates clipping, the optimizer step, `zero_grad()` and, under mixed precision,
-    the gradient scaler's unscale and update behind the accumulation gate it computes from its own `_steps`
-    counter, while `inference_step` runs under `torch.no_grad()`. The learner owns the training counters:
+    the gradient scaler's unscale and update on the number of batches since training began or resumed,
+    while `inference_step` runs under `torch.no_grad()`. The learner owns the training counters:
     `steps`, `updates` and `has_updated` report completed counts after each step, and
-    `restore_counters` seeds them after a checkpoint restore. Under float16 the gate keeps intent semantics:
+    `restore_counters` starts a new accumulation window. Under float16 the gate keeps intent semantics:
     `has_updated` reports that an apply was attempted, not that the gradient scaler let it land. `outputs`
     names the criteria the steps return, and `models`, `optimizers`, `optimizer_models`, `grad_scalers`,
     `learning_rates`, `weight_decays` and `param_group_names` expose what a trainer reads off the learner.
@@ -515,6 +515,7 @@ class {self.classname}:
                 structcast_model.torch.split_mixed_param_groups(optimizer)
         self._requires_grad_defaults = {{{defaults}}}
         self._steps = 0
+        self._accumulation_start = 0
         self._updates = 0
         self._has_updated = False
         self.inputs = {self.inputs}
@@ -532,6 +533,8 @@ class {self.classname}:
     def restore_counters(self, steps: int, updates: int) -> None:
         self._steps = steps
         self._updates = updates
+        self._accumulation_start = steps
+        self._has_updated = False
 
     @property
     def steps(self):

@@ -738,6 +738,7 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
         ddp = DistributedDataParallelStrategy(device="cpu")
         for strategy, dcp in ((fsdp, None), (fsdp, False), (ddp, None)):
             checkpoint = pathlib.Path(result_dir) / f"{type(strategy).__name__}-{dcp}"
+            torch.manual_seed(42)
             live = _checkpoint_learner(strategy, resume=False)
             step(live)
             step(live)
@@ -753,6 +754,7 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
             saver = TrainingStateSaver(logger=logger, strategy=strategy, dcp=dcp)
             saver.on_epoch_end(info)
             assert (checkpoint / "weights").is_dir() == (strategy is fsdp and dcp is None)
+            assert not list(checkpoint.glob("gradients-*.pt"))
             fresh = _checkpoint_learner(strategy, resume=True)
             assert (
                 restore_training_state(
@@ -767,20 +769,18 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
             )
             assert fresh.counters == (5, 2)
             assert int(fresh.models["ema_model"].n_averaged) == 2
-            step(live)
+            # The reference takes three complete updates without the discarded rank-local backward.
+            torch.manual_seed(42)
+            reference = _checkpoint_learner(strategy, resume=False)
+            for _ in range(3):
+                step(reference)
             step(fresh)
             torch.testing.assert_close(
-                strategy.state_dict(live.models), strategy.state_dict(fresh.models), rtol=0, atol=0
+                strategy.state_dict(reference.models), strategy.state_dict(fresh.models), rtol=0, atol=0
             )
-            assert fresh.optimizers["opt"].scheduler.state_dict() == live.optimizers["opt"].scheduler.state_dict()
+            assert fresh.optimizers["opt"].scheduler.state_dict() == reference.optimizers["opt"].scheduler.state_dict()
         with pytest.raises(RuntimeError, match="FileExistsError"):
             saver.on_epoch_end(info)
-        if rank == 0:
-            (checkpoint / "gradients-1.pt").unlink()
-        with pytest.raises(RuntimeError, match="Pending gradients for rank 1"):
-            restore_training_state(
-                resume="remote", strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=logger
-            )
         with pytest.raises(RuntimeError, match="missing checkpoint"):
             restore_training_state(
                 resume="missing", strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=logger
@@ -793,5 +793,5 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
 
 
 def test_checkpoint_publication_and_next_update_across_ranks(tmp_path: pathlib.Path) -> None:
-    """Both layouts resume exactly and a writer failure reaches both ranks before another collective."""
+    """Both layouts resume with fresh gradients and a writer failure reaches both ranks."""
     assert all(result["complete"] for result in _spawn(_checkpoint_publication_worker, tmp_path))

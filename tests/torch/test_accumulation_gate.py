@@ -140,16 +140,11 @@ def test_the_applied_gradient_is_the_mean_of_exactly_the_window(
 
 
 @pytest.mark.parametrize("window", WINDOWS)
-def test_a_resume_through_restore_counters_keeps_the_phase_of_the_window(
+def test_resume_starts_a_full_window_at_any_global_step(
     tmp_path: Path, window: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A learner restored at any step goes on closing its window on the call that makes `steps` a multiple of `N`.
-
-    The gate reads only the restored `steps`, so a checkpoint taken mid-window resumes mid-window: the
-    apply, `zero_grad`, the sync flag and the EMA update (counted from the restore, as the average itself
-    is not restored) land where the uninterrupted run would have put them.
-    """
-    batches = _batches(window)
+    """Optimizer, sync and EMA wait for a complete window of new batches after resume."""
+    batches = _batches(2 * window)
     for restored in range(2 * window):
         (directory := tmp_path / f"restored-{restored}").mkdir()
         gate = _Gate(directory, window, monkeypatch)
@@ -157,10 +152,14 @@ def test_a_resume_through_restore_counters_keeps_the_phase_of_the_window(
         averaged = 0
         for call, batch in enumerate(batches, start=1):
             total = restored + call
-            applied = total % window == 0
+            applied = call % window == 0
             result = gate.call(batch)
             averaged += int(applied)
-            assert (result["applied"], result["steps"], result["updates"]) == (applied, total, total // window)
+            assert (result["applied"], result["steps"], result["updates"]) == (
+                applied,
+                total,
+                restored // window + averaged,
+            )
             assert result["ema_updates"] == averaged
             assert (result["optimizer_steps"], result["zero_grads"], result["armed"]) == (
                 int(applied),

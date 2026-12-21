@@ -94,6 +94,8 @@ A Logger transfers complete artifacts. A strategy provides the target layout for
 **Training state**:
 The weights and complementary data needed to resume at an epoch boundary, including optimizer and
 scaler state, counters and the target, direction, value and step of every best criterion.
+Torch resumes with a fresh gradient accumulation window. Saving alone preserves live gradients
+across epochs. Only completed updates contribute gradients to the saved weights.
 
 **Checkpoint strategy**:
 The operations that run a shared filesystem or logger action once and synchronize participating
