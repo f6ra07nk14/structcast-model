@@ -276,7 +276,7 @@ class FlaxTrainingStateSaver:
             for name, scale in getattr(learner, "grad_scalers", {}).items()
         }
         states["meta"] = {"epoch": info.epoch, "step": info.step, "update": info.update, **dict(self.extra_meta)}
-        with saving(self.logger, self.bests) as directory:
+        with saving(self.logger, self.bests, storage="orbax") as directory:
             save_checkpoint(directory, states, orbax=True)
 
 
@@ -316,8 +316,8 @@ def restore_training_state(
     Returns:
         int: The epoch to continue at: the saved one plus one.
     """
-    with loading(logger, resume, bests) as directory:
-        saved_state = load_checkpoint(directory, strategy.checkpoint_state(models, learner.optimizers))
+    with loading(logger, resume, bests, formats=("orbax",)) as (directory, _):
+        saved_state = load_checkpoint(directory, strategy.checkpoint_state(models, learner.optimizers), orbax=True)
         meta = saved_state["meta"]
         epoch, steps, updates = int(meta["epoch"]), int(meta["step"]), int(meta["update"])
         scales = {}

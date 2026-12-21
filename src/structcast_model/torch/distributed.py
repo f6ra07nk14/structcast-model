@@ -12,16 +12,19 @@ Every ``state_dict``/``load_state_dict`` implementation routes through
 """
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import chain
 from logging import getLogger
 import os
+import pickle
+import random
 import re
 from types import ModuleType
 from typing import Any, Literal, ParamSpec, TypeGuard, TypeVar, cast, overload
 
+import numpy as np
 from structcast.utils.lazy_import import try_import
 from timm.layers import convert_sync_batchnorm
 from timm.utils.distributed import init_distributed_device_so, is_distributed_env, world_info_from_env
@@ -577,6 +580,27 @@ def _localize_average(average: AveragedModel) -> None:
         average.multi_avg_fn = blend
 
 
+@contextmanager
+def _host_rng(seed: int) -> Iterator[None]:
+    """Isolate host RNGs and reject draws that bypass distributed tensor placement."""
+    python_state = random.getstate()
+    numpy_state = np.random.get_state(legacy=False)
+    try:
+        random.seed(seed)
+        np.random.seed(seed)
+        before = random.getstate(), pickle.dumps(np.random.get_state(legacy=False))
+        yield
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            if before != (random.getstate(), pickle.dumps(np.random.get_state(legacy=False))):
+                raise ValueError(
+                    "Python and NumPy random initialization cannot account for shard placement. "
+                    "Supply a deterministic initializer or use supported DTensor random operations."
+                )
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+
+
 class _InitializationRNG(TorchDispatchMode):
     """Track random operations even when an initializer supplies a private generator."""
 
@@ -698,7 +722,7 @@ class _PreparationMixin:
     def _materialize(self, models: Mapping[str, torch.nn.Module]) -> None:
         """Allocate local shards and use a common seed without changing the training RNG stream."""
         device = torch.device(self.device)
-        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        with _host_rng(self.seed), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
             torch.random.default_generator.manual_seed(self.seed)
             if device.type == "cuda":
                 torch.cuda.manual_seed(self.seed)

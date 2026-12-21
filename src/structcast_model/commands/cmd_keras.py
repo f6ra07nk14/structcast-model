@@ -104,10 +104,10 @@ def export(source: Path = scm_args.checkpoint_source, destination: Path = scm_ar
     if destination.exists():
         raise FileExistsError(destination)
     backend = scm_loggers.KerasStateBackend()
-    with loading(scm_loggers.NullLogger(), str(source), ()) as directory:
+    with loading(scm_loggers.NullLogger(), str(source), (), formats=("npz", "orbax")) as (directory, storage):
         weights = (
             orbax_weights_to_numpy(directory / "weights" / "models")
-            if (directory / "weights").is_dir()
+            if storage == "orbax"
             else backend.load(directory / "weights.npz")["models"]
         )
         backend.save(weights, destination.parent, destination.stem)

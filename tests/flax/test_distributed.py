@@ -241,7 +241,8 @@ RESTORE_SCRIPT = (
 strategy = FlaxDistributedStrategy(preset="fsdp", min_size=0)
 model, optimizer = build(2)
 target = strategy.checkpoint_state({"model": model}, {"optimizer": optimizer})
-strategy.load_state_dict({"model": model}, {"optimizer": optimizer}, None, load_checkpoint(Path(sys.argv[1]), target))
+state = load_checkpoint(Path(sys.argv[1]), target, orbax=True)
+strategy.load_state_dict({"model": model}, {"optimizer": optimizer}, None, state)
 print(json.dumps(fingerprint(model, optimizer)))
 """
 )
@@ -330,6 +331,12 @@ def test_the_single_preset_builds_a_size_one_auto_mesh() -> None:
 
     assert strategy.mesh.shape == {"data": 1}
     assert strategy.mesh.axis_types == (jax.sharding.AxisType.Auto,)
+
+
+def test_single_device_consumes_the_whole_dataset() -> None:
+    """Loader partitioning and seeding must address the only data replica."""
+    strategy = FlaxDistributedStrategy()
+    assert (strategy.data_rank, strategy.data_world_size) == (0, 1)
 
 
 def test_an_unknown_preset_is_refused() -> None:

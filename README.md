@@ -445,12 +445,12 @@ Key arguments:
 - `-f/--validation-frequency`: run validation every N epochs
 - `-LC/--lower-criterion`: criteria where lower is better
 - `-HC/--higher-criterion`: criteria where higher is better
-- `-SC/--save-criterion`: criteria that should trigger best-model saving
+- `-SC/--save-criterion`: monitored criteria whose best records should retain checkpoint references
 - `--logger`: experiment tracking service, `mlflow` (default) or `wandb`
 - `-E/--experiment`: experiment name passed to the logger
 - `-A/--log-artifacts`: files to store as run artifacts
 - `--trainer`: StructCast pattern for a `TorchTrainer` replacement, when the default loop is not enough
-- `--strategy`: StructCast pattern for the `DistributedStrategy`; it is called with the resolved `device` and `local_rank`. Defaults to `DistributedDataParallelStrategy` when a distributed environment is detected, and `SingleDeviceStrategy` otherwise
+- `--strategy`: StructCast pattern for the `DistributedStrategy`; its factory receives `device`, `local_rank`, `seed`, `resume`, `compile_kw` and `initializers`. Defaults to `DistributedDataParallelStrategy` when a distributed environment is detected, and `SingleDeviceStrategy` otherwise
 - `--resume` accepts a local checkpoint directory, an MLflow `runs:/<run_id>/<checkpoint>` URI or a W&B `wandb://<entity>/<project>/<run_id>/<checkpoint>:v0` reference. Use the matching logger for remote storage.
 
 What the train command does internally:
@@ -465,7 +465,7 @@ What the train command does internally:
 
 #### Distributed Training with `torchrun`
 
-Run distributed training on a single host with a temporary directory accessible to every local process.
+Run distributed training on a single host with a temporary directory accessible to every local process. Set `TMPDIR` to a shared local disk with room for the checkpoint.
 
 > **⚠️ SyncBatchNorm**
 >
@@ -551,17 +551,18 @@ scm format cfg/torch/others/default_timm.yaml \
 
 ##### Distributed Training Notes
 
-- **Seed reproducibility** — Each rank's random seed is offset by `global_rank` to ensure different data augmentation across processes while remaining reproducible.
+- **Seed reproducibility** — The training seed is offset by `strategy.data_rank` to ensure different data augmentation across processes while remaining reproducible.
 - **Learning rate scaling** — When scaling to multiple GPUs, consider adjusting the learning rate. A common practice is [linear scaling](https://arxiv.org/abs/1706.02677): multiply the base learning rate by the number of GPUs. This must be configured in the learner template or optimizer settings — `scm torch train` does not scale the learning rate automatically.
 - **SyncBatchNorm** — under DDP and FSDP2, `scm torch train` converts `BatchNorm` layers to [`SyncBatchNorm`](https://docs.pytorch.org/docs/stable/generated/torch.nn.SyncBatchNorm.html) automatically before the models are wrapped, on non-CPU devices. Turn it off with `_bind_: {sync_batchnorm: false}` on the strategy pattern; see the [SyncBatchNorm note](#distributed-training-with-torchrun) for the limitations, including the `torch.compile` graph break and the compilation a replaced layer loses when it is the model root or a `shard_modules` match.
 - **`torch.compile` and the strategy** — with `--compile`, the strategy decides where its compile units sit: the model root in place by default, the matched `shard_modules` blocks under per-block FSDP2 — always **before** wrapping, so the strategy wrapper stays outermost. The learner's generated `_flow_*` functions compile on a single device only (distributed wrappers graph-break inside them); the eager step methods are never compiled.
 - **Checkpoint format** — FSDP2, TP and FSDP2+TP default to distributed checkpoint directories. Single device and DDP default to full CPU files. Choose `--dcp` or `--no-dcp` to override the writer. Restore detects the format. DCP requires the learner to declare `optimizer_models` for each optimizer. Use a native Torch optimizer or a scheduler wrapper exposing its native optimizer and scheduler.
-- **Sharded initialization** — The CLI builds on `meta`, resolves lazy shapes, copies the EMA module, shards both models and allocates local storage with `to_empty`. On fresh runs the strategy resets modules before applying custom initializers. Return `True` from an initializer when it fully initializes direct state that lacks a reset. Unsupported distributed random initialization raises an error. Use deterministic initialization on CPU meshes.
+- **Sharded initialization** — The CLI builds on `meta`, resolves lazy shapes, copies the EMA module, shards both models and allocates local storage with `to_empty`. On fresh runs the strategy resets modules before applying custom initializers. Return `True` from an initializer when it fully initializes direct state that lacks a reset. Use supported DTensor random operations on GPU meshes and deterministic initialization on CPU meshes. Avoid random draws through Python, NumPy or private host generators. A return value of `True` asserts coverage of every direct tensor.
+- **Pending gradients** — When a Torch epoch ends inside an accumulation window, the checkpoint includes a gradient file per rank. Resume with the original layout and accumulation settings. FSDP2 may keep pending gradients inaccessible when the reduction dtype differs from the parameter dtype. In that case the saver warns and resume refuses the checkpoint. Choose an epoch length divisible by the accumulation window to avoid that limitation and the extra gradient I/O.
 - **EMA** — `AveragedModel` keeps the configured averaging function. Each rank updates its local shards. EMA groups reshard after every forward. Accumulation and AMP retain the learner's update schedule.
 
 #### Save, resume and export on one host
 
-All frameworks write one set of inference weights per saved epoch and separate resume state. The last file, `manifest.json`, records completion and each best metric's name, direction, value, step and saved checkpoint reference. Multiple improvements can point to the same directory. After resume, follow the record's reference to find a best from another run. Download that checkpoint with the tracking service before exporting. Successful transfers release local staging. Remote artifacts remain until you remove them. Check references in every run before deleting a checkpoint.
+All frameworks write one set of inference weights per saved epoch and separate resume state. The last file, `manifest.json`, records the format, weights and resume paths, and each best metric's name, direction, value, step and saved checkpoint reference. Multiple improvements can point to the same directory. After resume, follow the record's reference to find a best from another run. Download that checkpoint with the tracking service before exporting. Successful transfers release local staging. Remote artifacts remain until you remove them. Check references in every run before deleting a checkpoint.
 
 Pass the downloaded directory and an output path to the corresponding export command.
 

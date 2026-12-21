@@ -45,12 +45,13 @@ def test_best_records_share_weights_and_survive_partial_replacement(tmp_path: Pa
     bests = monitors()
     for best in bests:
         best.on_epoch_end(info)
-    with saving(first, bests) as path:
+    with saving(first, bests, storage="pt") as path:
+        (path / "resume.pt").touch()
         (path / "weights.pt").write_bytes(b"first")
     (checkpoint,) = first.root.iterdir()
     second = LocalRun(tmp_path / "second")
     resumed = monitors()
-    with loading(second, str(checkpoint), resumed) as path:
+    with loading(second, str(checkpoint), resumed, formats=("pt",)) as (path, _):
         assert (path / "weights.pt").read_bytes() == b"first"
     assert [(b.value, b.step) for b in resumed] == [(2, 4), (0.75, 4), (7, 4)]
     assert resumed[0].reference == resumed[1].reference == str(checkpoint)
@@ -58,7 +59,8 @@ def test_best_records_share_weights_and_survive_partial_replacement(tmp_path: Pa
     info.logs().update(loss=1.5)
     for best in resumed:
         best.on_epoch_end(info)
-    with saving(second, resumed) as path:
+    with saving(second, resumed, storage="pt") as path:
+        (path / "resume.pt").touch()
         (path / "weights.pt").write_bytes(b"second")
     (replacement,) = second.root.iterdir()
     assert resumed[0].reference == str(replacement)
@@ -68,7 +70,21 @@ def test_best_records_share_weights_and_survive_partial_replacement(tmp_path: Pa
 
 def test_failed_save_never_publishes_a_manifest(tmp_path: Path) -> None:
     """An interrupted write must leave the remote run untouched."""
-    with pytest.raises(OSError, match="write failed"), saving(LocalRun(tmp_path), []) as path:
+    with pytest.raises(OSError, match="write failed"), saving(LocalRun(tmp_path), [], storage="pt") as path:
         raise OSError("write failed")
     assert not list(tmp_path.iterdir())
     assert not (path / "manifest.json").exists()
+
+
+def test_reading_uses_the_published_format_even_with_stale_shards(tmp_path: Path) -> None:
+    """Stale DCP files must not change how full checkpoints load."""
+    logger = LocalRun(tmp_path)
+    with saving(logger, [], storage="pt") as path:
+        (path / "weights.pt").touch()
+        (path / "resume.pt").touch()
+    (checkpoint,) = tmp_path.iterdir()
+    (checkpoint / "weights").mkdir()
+    with loading(logger, str(checkpoint), [], formats=("pt", "dcp")) as (_, storage):
+        assert storage == "pt"
+    with pytest.raises(ValueError, match="format"), loading(logger, str(checkpoint), [], formats=("orbax",)):
+        pytest.fail("Reject incompatible checkpoint formats before restoring state.")

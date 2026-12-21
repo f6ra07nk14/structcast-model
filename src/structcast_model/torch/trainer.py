@@ -1,6 +1,6 @@
 """Trainer for PyTorch models."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from logging import getLogger
@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import TypeAdapter, ValidationError
 import torch.distributed.checkpoint as dcp
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor
 
 from structcast_model import checkpoints
 from structcast_model.base_trainer import BaseInfo, BaseTrainer, BestCriterion, Learner
@@ -50,7 +52,8 @@ def create_torch_inputs(shape: Any, *, batch_size: int = 1) -> Any:
             This will be prepended to the shape of every tensor specification.
 
     Returns:
-        Any: The created inputs, which can be a tensor, a dictionary of tensors, or a list of tensors.
+        Any: A tensor, a dictionary of tensors or a list of tensors. Meta inputs use float32
+            for shape inference when the requested dtype would require autocast.
 
     Raises:
         ValueError: If the shape is neither a tensor specification nor a dictionary or list nesting more of them.
@@ -68,7 +71,6 @@ def create_torch_inputs(shape: Any, *, batch_size: int = 1) -> Any:
         )
         dtype = DTYPES[node.DTYPE]
         if torch.get_default_device().type == "meta" and dtype in (torch.float16, torch.bfloat16):
-            # Meta kernels infer shapes without an autocast backend.
             dtype = torch.float32
         return initializer((batch_size, *node.SHAPE), dtype=dtype)
     if isinstance(node, Mapping):
@@ -219,6 +221,94 @@ def _inference_models(models: Mapping[str, torch.nn.Module]) -> dict[str, torch.
     }
 
 
+def _gradient_parameters(models: Mapping[str, torch.nn.Module]) -> Iterator[tuple[str, torch.Tensor]]:
+    """Expose deferred gradients one FSDP group at a time, visiting inner groups first."""
+    for name, model in models.items():
+        if isinstance(model, torch.optim.swa_utils.AveragedModel):
+            continue
+        seen: set[str] = set()
+        for prefix, group in reversed(list(model.named_modules())):
+            if prefix and not isinstance(group, FSDPModule):
+                continue
+            if isinstance(group, FSDPModule):
+                group.unshard()
+            try:
+                for key, param in group.named_parameters(prefix=prefix):
+                    if key not in seen:
+                        seen.add(key)
+                        yield f"{name}.{key}", param
+            finally:
+                if isinstance(group, FSDPModule):
+                    group.reshard()
+
+
+def _gradient_layout(strategy: DistributedStrategy) -> tuple[str, int, int]:
+    """Pending gradients are local to the data slice and tensor partition of each rank."""
+    world = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+    return type(strategy).__name__, world, strategy.data_world_size
+
+
+def _gradient_io(path: Path, gradients: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read or write the local rank's gradients and report I/O failures before the next collective."""
+    distributed = torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if distributed else 0
+    file = path / f"gradients-{rank}.pt"
+    error = None
+    try:
+        if gradients is None:
+            gradients = torch.load(file, map_location="cpu", weights_only=True)
+        else:
+            torch.save(gradients, file)
+    except Exception as exc:
+        if not distributed:
+            raise
+        error = f"Pending gradients for rank {rank}: {exc}"
+    if distributed:
+        errors: list[str | None] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(errors, error)
+        if any(errors):
+            raise RuntimeError("; ".join(e for e in errors if e))
+    return gradients or {}
+
+
+def _save_gradients(
+    path: Path, strategy: DistributedStrategy, models: Mapping[str, torch.nn.Module], state: dict[str, Any]
+) -> None:
+    """Save each rank's deferred gradients without reducing them or changing the next backward."""
+    state["gradient_layout"] = _gradient_layout(strategy)
+    policy = getattr(strategy, "mp_policy", None) or {}
+    reduction = getattr(torch, policy["reduce_dtype"]) if policy.get("reduce_dtype") else None
+    gradients = {}
+    for key, param in _gradient_parameters(models):
+        grad = param.grad
+        if grad is not None:
+            tensor = grad.to_local() if isinstance(grad, DTensor) else grad
+            gradients[key] = (tensor.cpu(), str(getattr(grad, "placements", None)))
+        elif reduction and reduction != param.dtype:
+            state["hidden_gradients"] = True
+    if state.get("hidden_gradients"):
+        _logger.warning("FSDP reduction dtype can hide pending gradients. This checkpoint cannot resume.")
+    _gradient_io(path, gradients)
+
+
+def _restore_gradients(gradients: dict[str, Any], models: Mapping[str, torch.nn.Module]) -> None:
+    """Reattach unsynchronized gradients before the next accumulation microbatch."""
+    for key, param in _gradient_parameters(models):
+        if key not in gradients:
+            continue
+        gradient, placement = gradients.pop(key)
+        if placement != str(getattr(param, "placements", None)):
+            raise ValueError(f"Pending gradient layout changed for {key}.")
+        gradient = gradient.to(param.device)
+        if isinstance(param, DTensor):
+            gradient = DTensor.from_local(
+                gradient, param.device_mesh, param.placements, shape=param.shape, stride=param.stride()
+            )
+        param.grad = gradient
+    if gradients:
+        raise ValueError(f"Missing parameters for pending gradients: {list(gradients)}")
+
+
 @dataclass(kw_only=True, slots=True)
 class TrainingStateSaver:
     """Publish one set of inference weights and its matching resume data per epoch."""
@@ -229,7 +319,11 @@ class TrainingStateSaver:
     dcp: bool | None = None
 
     def on_epoch_end(self, info: BaseInfo[torch.nn.Module]) -> None:
-        """Gather full tensors or save shards collectively on the node's shared filesystem."""
+        """Gather full tensors or save shards collectively on the node's shared filesystem.
+
+        DCP initializes empty Adam state with a synthetic step. Keep uninitialized optimizers
+        separate before the first update to preserve their bias correction.
+        """
         learner = cast("TorchTrainer", info).learner
         distributed = torch.distributed.is_initialized()
         sharded = (
@@ -238,16 +332,28 @@ class TrainingStateSaver:
             else isinstance(self.strategy, (FullyShardedDataParallelStrategy, TensorParallelStrategy))
         )
         models = dict(info.models)
+        pending = bool(info.step and not getattr(learner, "has_updated", True))
+        cold = {
+            n: opt.state_dict()
+            for n, opt in learner.optimizers.items()
+            if pending and not info.update and not getattr(opt, "state", None)
+        }
+        optimizers = {n: opt for n, opt in learner.optimizers.items() if n not in cold}
         states = self.strategy.state_dict(
-            _inference_models(models), learner.optimizers, learner.optimizer_models, sharded=sharded
+            _inference_models(models), optimizers, learner.optimizer_models, sharded=sharded
         )
+        states["uninitialized"] = cold
         weights = states.pop("models")
         states["n_averaged"] = {
             name: int(m.n_averaged) for name, m in models.items() if isinstance(m, torch.optim.swa_utils.AveragedModel)
         }
         states["grad_scalers"] = {n: s.state_dict() for n, s in getattr(learner, "grad_scalers", {}).items()}
         states["meta"] = {"epoch": info.epoch, "step": info.step, "update": info.update}
-        with checkpoints.saving(self.logger, self.bests, distributed=distributed) as path:
+        with checkpoints.saving(
+            self.logger, self.bests, storage="dcp" if sharded else "pt", distributed=distributed
+        ) as path:
+            if pending:
+                _save_gradients(path, self.strategy, models, states)
             if sharded:
                 dcp.save(weights, checkpoint_id=path / "weights")
                 dcp.save(states.pop("optimizers"), checkpoint_id=path / "resume")
@@ -259,23 +365,34 @@ class TrainingStateSaver:
 
 def _read_checkpoint(
     path: Path,
+    sharded: bool,
     strategy: DistributedStrategy,
     models: Mapping[str, torch.nn.Module],
     learner: Learner[torch.nn.Module],
 ) -> dict[str, Any]:
     """Read full files by memory mapping them on each rank, or load DCP into the current layout."""
     weights = _inference_models(models)
-    sharded = (path / "weights").is_dir()
+    source = path / "resume" / "trainer.pt" if sharded else path / "resume.pt"
+    state = torch.load(source, map_location="cpu", weights_only=True, mmap=True)
+    if state.get("hidden_gradients"):
+        raise ValueError("This checkpoint lacks pending FSDP gradients. Resume at an update boundary.")
+    if "gradient_layout" in state and state["gradient_layout"] != _gradient_layout(strategy):
+        raise ValueError("Pending gradients require the original distributed layout.")
+    gradients = _gradient_io(path) if "gradient_layout" in state else None
+    cold = state.get("uninitialized", {})
+    optimizers = {n: opt for n, opt in learner.optimizers.items() if n not in cold}
     if sharded:
-        state = torch.load(path / "resume" / "trainer.pt", map_location="cpu", weights_only=True)
-        target = strategy.state_dict(weights, learner.optimizers, learner.optimizer_models, sharded=True)
+        target = strategy.state_dict(weights, optimizers, learner.optimizer_models, sharded=True)
         dcp.load(target["models"], checkpoint_id=path / "weights")
         dcp.load(target["optimizers"], checkpoint_id=path / "resume")
         state.update(models=target["models"], optimizers=target["optimizers"])
     else:
-        state = torch.load(path / "resume.pt", mmap=True, map_location="cpu", weights_only=True)
         state["models"] = torch.load(path / "weights.pt", mmap=True, map_location="cpu", weights_only=True)
-    strategy.load_state_dict(weights, learner.optimizers, learner.optimizer_models, state, shared=True, sharded=sharded)
+    strategy.load_state_dict(weights, optimizers, learner.optimizer_models, state, shared=True, sharded=sharded)
+    for name, saved in cold.items():
+        learner.optimizers[name].load_state_dict(saved)
+    if gradients is not None:
+        _restore_gradients(gradients, models)
     for name, model in models.items():
         if isinstance(model, torch.optim.swa_utils.AveragedModel):
             model.n_averaged.fill_(state["n_averaged"][name])
@@ -294,8 +411,10 @@ def restore_training_state(
     bests: Sequence[TorchBestCriterion] = (),
 ) -> int:
     """Download a completed checkpoint once, restore all ranks and return the next epoch."""
-    with checkpoints.loading(logger, resume, bests, distributed=torch.distributed.is_initialized()) as path:
-        state = _read_checkpoint(path, strategy, models, learner)
+    with checkpoints.loading(
+        logger, resume, bests, formats=("pt", "dcp"), distributed=torch.distributed.is_initialized()
+    ) as (path, storage):
+        state = _read_checkpoint(path, storage == "dcp", strategy, models, learner)
     for scaler_name, scaler in getattr(learner, "grad_scalers", {}).items():
         if state.get("grad_scalers", {}).get(scaler_name):
             scaler.load_state_dict(state["grad_scalers"][scaler_name])

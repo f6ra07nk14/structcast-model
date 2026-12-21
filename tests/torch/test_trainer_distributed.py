@@ -502,7 +502,7 @@ def test_fsdp2_tensor_parallel_trains_the_model_one_process_would_have(tmp_path:
 
     Two CPU ranks only reach a ``(1, 2)`` mesh, so this pins the composition -- the mesh, the order,
     and one training step through both -- and not a data axis wider than one. A real ``(2, 2)`` needs
-    four ranks and is left to the GPU validation the ADR asks for.
+    four ranks and requires a separate GPU check.
     """
     pytest.importorskip("torch.distributed.fsdp")
     results = _spawn(_fsdp2_tensor_parallel_worker, tmp_path)
@@ -681,6 +681,33 @@ def test_sharded_averages_follow_native_buffer_policy_after_inference(tmp_path: 
     assert _spawn(_sharded_averages_worker, tmp_path) == [{"updates": 3}] * WORLD_SIZE
 
 
+def _checkpoint_learner(
+    strategy: FullyShardedDataParallelStrategy | DistributedDataParallelStrategy, *, resume: bool
+) -> Any:
+    """Use a real scheduler wrapper and an independently sharded shadow model."""
+    strategy.resume = resume
+    with torch.device(strategy.initialization_device if resume else "cpu"):
+        module = torch.nn.Linear(4, 2)
+        ema = AveragedModel(module, multi_avg_fn=get_ema_multi_avg_fn(0.9)).requires_grad_(False)
+    models = strategy.prepare({"model": module}, {"model": ema})
+    opt = OptimizerWithNativeScheduler(
+        list(models["model"].named_parameters()),
+        {"opt": "torch.optim.AdamW", "lr": 0.1},
+        {"name": "StepLR", "step_size": 1},
+    )
+    models["ema_model"] = ema
+    learner = SimpleNamespace(
+        models=models,
+        optimizers={"opt": opt},
+        optimizer_models={"opt": ["model"]},
+        steps=5,
+        updates=2,
+        has_updated=False,
+    )
+    learner.restore_counters = lambda steps, updates: setattr(learner, "counters", (steps, updates))
+    return learner
+
+
 def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
     """Exercise the collective saver, the shared restore path and a failed primary write."""
 
@@ -695,41 +722,27 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
                 raise FileNotFoundError("missing checkpoint")
             return copytree(checkpoint, directory / "local")
 
-    def build(*, resume: bool) -> Any:
-        strategy.resume = resume
-        with torch.device("meta" if resume else "cpu"):
-            module = torch.nn.Linear(4, 2)
-            ema = AveragedModel(module, multi_avg_fn=get_ema_multi_avg_fn(0.9)).requires_grad_(False)
-        models = strategy.prepare({"model": module}, {"model": ema})
-        opt = OptimizerWithNativeScheduler(
-            list(models["model"].named_parameters()),
-            {"opt": "torch.optim.AdamW", "lr": 0.1},
-            {"name": "StepLR", "step_size": 1},
-        )
-        models["ema_model"] = ema
-        learner = SimpleNamespace(
-            models=models, optimizers={"opt": opt}, optimizer_models={"opt": ["model"]}, steps=4, updates=2
-        )
-        learner.restore_counters = lambda steps, updates: setattr(learner, "counters", (steps, updates))
-        return learner
-
     def step(learner: Any) -> None:
         model = learner.models["model"]
         opt = learner.optimizers["opt"]
-        opt.zero_grad()
+        sync_gate(model, True)
         _train_one_step(model, opt)
+        opt.zero_grad()
         opt.scheduler.step()
         learner.models["ema_model"].update_parameters(model)
 
     _init(rank, world_size, init_file)
     try:
-        strategy = FullyShardedDataParallelStrategy(device="cpu")
         logger = Recorder()
-        for dcp in (None, False):
-            checkpoint = pathlib.Path(result_dir) / str(dcp)
-            live = build(resume=False)
+        fsdp = FullyShardedDataParallelStrategy(device="cpu")
+        ddp = DistributedDataParallelStrategy(device="cpu")
+        for strategy, dcp in ((fsdp, None), (fsdp, False), (ddp, None)):
+            checkpoint = pathlib.Path(result_dir) / f"{type(strategy).__name__}-{dcp}"
+            live = _checkpoint_learner(strategy, resume=False)
             step(live)
             step(live)
+            sync_gate(live.models["model"], False)
+            live.models["model"](torch.ones(3, 4) * (rank + 1)).sum().backward()
             info = TorchTrainer(
                 device="cpu",
                 learner=live,
@@ -739,8 +752,8 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
             info.epoch = 1
             saver = TrainingStateSaver(logger=logger, strategy=strategy, dcp=dcp)
             saver.on_epoch_end(info)
-            assert (checkpoint / "weights").is_dir() == (dcp is None)
-            fresh = build(resume=True)
+            assert (checkpoint / "weights").is_dir() == (strategy is fsdp and dcp is None)
+            fresh = _checkpoint_learner(strategy, resume=True)
             assert (
                 restore_training_state(
                     resume="remote",
@@ -752,7 +765,7 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
                 )
                 == 2
             )
-            assert fresh.counters == (4, 2)
+            assert fresh.counters == (5, 2)
             assert int(fresh.models["ema_model"].n_averaged) == 2
             step(live)
             step(fresh)
@@ -760,9 +773,14 @@ def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, r
                 strategy.state_dict(live.models), strategy.state_dict(fresh.models), rtol=0, atol=0
             )
             assert fresh.optimizers["opt"].scheduler.state_dict() == live.optimizers["opt"].scheduler.state_dict()
-        # Publishing to a directory that already exists fails only on the writer.
         with pytest.raises(RuntimeError, match="FileExistsError"):
             saver.on_epoch_end(info)
+        if rank == 0:
+            (checkpoint / "gradients-1.pt").unlink()
+        with pytest.raises(RuntimeError, match="Pending gradients for rank 1"):
+            restore_training_state(
+                resume="remote", strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=logger
+            )
         with pytest.raises(RuntimeError, match="missing checkpoint"):
             restore_training_state(
                 resume="missing", strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=logger

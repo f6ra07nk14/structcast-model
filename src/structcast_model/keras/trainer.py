@@ -298,11 +298,14 @@ def restore_training_state(
     Raises:
         ValueError: If the state was saved on another Keras backend.
     """
-    with loading(logger, resume, bests, distributed=strategy.world_size > 1) as directory:
+    with loading(logger, resume, bests, formats=("npz", "orbax"), distributed=strategy.world_size > 1) as (
+        directory,
+        storage,
+    ):
         target = None
-        if (directory / "weights").is_dir() and keras.backend.backend() == "jax":
+        if storage == "orbax" and keras.backend.backend() == "jax":
             target = strategy.state_dict(models, learner.optimizers, native=True)
-        saved = load_checkpoint(directory, target)
+        saved = load_checkpoint(directory, target, orbax=storage == "orbax")
         backend = keras.backend.backend()
         written = saved["meta"]["backend"]
         if written != backend:
@@ -384,7 +387,9 @@ class KerasTrainingStateSaver:
         if paths:
             states["meta"]["ema_pairs"] = paths
         distributed = self.strategy.world_size > 1
-        with saving(self.logger, self.bests, distributed=distributed) as directory:
+        with saving(
+            self.logger, self.bests, storage="orbax" if self.strategy.sharded else "npz", distributed=distributed
+        ) as directory:
             primary(distributed, lambda: save_checkpoint(directory, states, orbax=self.strategy.sharded))
 
 

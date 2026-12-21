@@ -959,7 +959,9 @@ def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_pa
     states["grad_scalers"] = {}
     states["meta"] = {"epoch": 1, "step": trained.steps, "update": trained.updates}
 
-    (tmp_path / "manifest.json").write_text('{"bests": []}')
+    (tmp_path / "manifest.json").write_text(
+        '{"bests": [], "format": "pt", "weights": "weights.pt", "resume": "resume.pt"}'
+    )
     torch.save(states.pop("models"), tmp_path / "weights.pt")
     torch.save(states, tmp_path / "resume.pt")
     resumed = _build(7)

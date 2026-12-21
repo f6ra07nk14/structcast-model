@@ -420,7 +420,9 @@ def test_train_end_to_end(tmp_path: Path, cli_runner: CliRunner, patterns: tuple
     artifacts = {artifact.path for artifact in MlflowClient().list_artifacts(run.info.run_id)}
     assert "arguments.yaml" in artifacts
     assert len([name for name in artifacts if name.startswith("checkpoint-")]) == 2
-    latest = max((tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path)["meta"]["epoch"])
+    latest = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path, orbax=True)["meta"]["epoch"]
+    )
     destination = tmp_path / "export"
     exported = cli_runner.invoke(app, ["export", str(latest), str(destination)])
     assert exported.exit_code == 0, exported.exception
@@ -509,7 +511,9 @@ def test_train_resumes_from_a_saved_training_state(
 ) -> None:
     """--resume continues at the epoch after the saved one, with the state the first run left."""
     _train(cli_runner, patterns, tmp_path, experiment="flax-resume", epochs=2, extra=["--compile", "true"])
-    state = max((tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path)["meta"]["epoch"])
+    state = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path, orbax=True)["meta"]["epoch"]
+    )
     with caplog.at_level(logging.INFO, logger="structcast_model.flax.trainer"):
         _train(
             cli_runner,
@@ -552,7 +556,7 @@ def test_train_resumes_the_averaged_shadow_models_the_learner_declares(
     ]
     _train(cli_runner, averaging, tmp_path, experiment="flax-ema-resume", epochs=1, extra=one_batch)
     (first,) = (tmp_path / "mlruns").rglob("checkpoint-*")
-    saved = load_checkpoint(first)["models"]
+    saved = load_checkpoint(first, orbax=True)["models"]
 
     _train(
         cli_runner,
@@ -564,7 +568,7 @@ def test_train_resumes_the_averaged_shadow_models_the_learner_declares(
     )
 
     path = next(p for p in (tmp_path / "mlruns").rglob("checkpoint-*") if p != first)
-    resumed = load_checkpoint(path)["models"]
+    resumed = load_checkpoint(path, orbax=True)["models"]
     expected = 0.5 * jnp.asarray(saved["ema_model"]["fc"]["kernel"]) + 0.5 * jnp.asarray(
         resumed["model"]["fc"]["kernel"]
     )
@@ -582,7 +586,9 @@ def test_train_warns_when_the_optimizer_pattern_changed_between_save_and_resume(
     with another, the loader names the segment.
     """
     _train(cli_runner, patterns, tmp_path, experiment="flax-rebuilt-optimizer", epochs=1)
-    state = max((tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path)["meta"]["epoch"])
+    state = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path, orbax=True)["meta"]["epoch"]
+    )
     raw = load_any(LEARNER_CFG)
     raw["LEARNERS"][0]["OPTIMIZER"][2] = {
         "_bind_": {"tx": ["_obj_", {"_addr_": "optax.sgd"}, {"_call_": {"learning_rate": 0.2}}]}

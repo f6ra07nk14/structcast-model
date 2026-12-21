@@ -12,7 +12,7 @@ from torch.nn import Module
 
 from structcast_model.base_trainer import BaseInfo, SimpleDataProvider
 from structcast_model.loggers.base import NullLogger
-from structcast_model.torch.distributed import SingleDeviceStrategy
+from structcast_model.torch.distributed import FullyShardedDataParallelStrategy, SingleDeviceStrategy, sync_gate
 from structcast_model.torch.trainer import (
     TorchBestCriterion,
     TorchTracker,
@@ -551,9 +551,11 @@ def test_training_state_saver_records_everything_needed_to_resume(tmp_path: Path
     )
     trainer.epoch = 3
     learner.restore_counters(steps=7, updates=2)
+    learner.has_updated = True
     recorder = _RecordingLogger(tmp_path / "checkpoint")
     strategy = SingleDeviceStrategy(device="cpu")
     TrainingStateSaver(logger=recorder, strategy=strategy, dcp=dcp).on_epoch_end(trainer)
+    assert not list(recorder.path.glob("gradients-*.pt"))
     if not dcp:
         weights = torch.load(recorder.path / "weights.pt", weights_only=True)
         torch.nn.Linear(4, 2).load_state_dict(weights["ema_model"], strict=True)
@@ -679,3 +681,77 @@ def test_two_improvements_share_one_weights_snapshot(tmp_path: Path) -> None:
     assert torch.load(logger.path / "weights.pt", weights_only=True) == {"gathered": True}
     assert bests[0].reference == bests[1].reference
     assert all(monitor.improved for monitor in bests)
+
+
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("updates", [0, 1])
+@pytest.mark.parametrize("optimizer", [torch.optim.AdamW, torch.optim.SGD])
+def test_resume_mid_window_keeps_the_next_update(tmp_path: Path, dcp: bool, updates: int, optimizer: Any) -> None:
+    """Three pending microbatches must contribute exactly once to the first update after restore."""
+
+    def build() -> Any:
+        model = torch.nn.Linear(2, 1)
+        opt = optimizer(model.parameters(), lr=0.1)
+        return _StubLearner(models={"model": model}, optimizers={"opt": opt})
+
+    def microstep(learner: Any, index: int) -> None:
+        model, opt = learner.models["model"], learner.optimizers["opt"]
+        (model(torch.tensor([[1.0, float(index)]])) * (1 if index < 4 else -1)).sum().backward()
+        if index == 4:
+            opt.step()
+            opt.zero_grad()
+
+    learner = build()
+    if updates:
+        microstep(learner, 4)
+    for index in range(1, 4):
+        microstep(learner, index)
+    learner.restore_counters(steps=updates * 4 + 3, updates=updates)
+    trainer = TorchTrainer(
+        device="cpu",
+        learner=learner,
+        tracker=TorchTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    trainer.epoch = 1
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    strategy = SingleDeviceStrategy(device="cpu")
+    TrainingStateSaver(logger=recorder, strategy=strategy, dcp=dcp).on_epoch_end(trainer)
+    if updates == 0:
+        assert not learner.optimizers["opt"].state
+    fresh = build()
+    restore_training_state(
+        resume=str(recorder.path), strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=recorder
+    )
+    for item in (learner, fresh):
+        microstep(item, 4)
+    torch.testing.assert_close(fresh.models["model"].state_dict(), learner.models["model"].state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        fresh.optimizers["opt"].state_dict()["state"], learner.optimizers["opt"].state_dict()["state"], rtol=0, atol=0
+    )
+
+
+def test_hidden_fsdp_accumulation_rejects_unsafe_resume(tmp_path: Path, single_process_gloo: None) -> None:
+    """FSDP casts deferred gradients into internal storage when the reduction dtype differs."""
+    strategy = FullyShardedDataParallelStrategy(
+        device="cpu", mp_policy={"param_dtype": "bfloat16", "reduce_dtype": "float32"}
+    )
+    models = strategy.prepare({"model": torch.nn.Linear(2, 1)}, {})
+    model = models["model"]
+    sync_gate(model, False)
+    model(torch.ones(1, 2)).sum().backward()
+    learner = _StubLearner(models=models, optimizers={"opt": torch.optim.SGD(model.parameters(), lr=0.1)})
+    learner.restore_counters(steps=1, updates=0)
+    info = TorchTrainer(
+        device="cpu",
+        learner=learner,
+        tracker=TorchTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    TrainingStateSaver(logger=recorder, strategy=strategy).on_epoch_end(info)
+    assert (recorder.path / "weights" / ".metadata").exists()
+    with pytest.raises(ValueError, match="pending FSDP gradients"):
+        restore_training_state(
+            resume=str(recorder.path), strategy=strategy, models=models, learner=learner, start_epoch=1, logger=recorder
+        )

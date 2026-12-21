@@ -71,6 +71,12 @@ def _run(source: str, tmp_path: Path, *args: str, backend: str, **environment: s
 # ---------------------------------------------------------------------------
 
 
+def test_single_device_consumes_the_whole_dataset() -> None:
+    """Loader partitioning and seeding must address the only data replica."""
+    strategy = KerasDistributedStrategy()
+    assert (strategy.data_rank, strategy.data_world_size) == (0, 1)
+
+
 def test_an_unknown_preset_is_refused() -> None:
     """A typo'd preset must fail at configuration time, not silently train on one device."""
     with pytest.raises(ValueError, match="Unknown preset"):
@@ -265,7 +271,7 @@ if preset in ("fsdp", "tp"):
         assert isinstance(exported, np.ndarray)
         np.testing.assert_array_equal(exported, before)
         model.variables[0].assign(np.zeros(before.shape, "float32"))
-        restored = load_checkpoint(Path(temp), state)
+        restored = load_checkpoint(Path(temp), state, orbax=True)
         strategy.load_state_dict(learner.models, learner.optimizers, None, restored)
         assert model.variables[0].value.sharding == before.sharding
         np.testing.assert_array_equal(model.variables[0].value, before)
@@ -895,7 +901,7 @@ def checkpoint(strategy, learner, x, y, out):
         resume="download", strategy=strategy, models=learner.models, learner=learner, start_epoch=1, logger=recorder
     )
     assert kernel_of(learner.models["model"]) == before
-    return load_checkpoint(target)
+    return load_checkpoint(target, orbax=strategy.sharded)
 
 # Reads one variable back out of a saved state, which nests it under the segments of its path.
 def saved(state, variable):
@@ -1035,7 +1041,7 @@ state = strategy.state_dict({"model": model})
 directory = Path(__file__).parent
 save_checkpoint(directory, state, orbax=False)
 norm.moving_mean.assign([0.])
-strategy.load_state_dict({"model": model}, {}, None, load_checkpoint(directory))
+strategy.load_state_dict({"model": model}, {}, None, load_checkpoint(directory, orbax=False))
 print(json.dumps({"means": [float(v.numpy()[0]) for v in norm.moving_mean.value.values]}))
 """,
         tmp_path,

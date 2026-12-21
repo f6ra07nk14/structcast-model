@@ -39,8 +39,15 @@ def primary(distributed: bool, action: Callable[[], _T]) -> _T:
     return message[0]
 
 
+def _layout(storage: str) -> dict[str, str]:
+    suffix = {"pt": ".pt", "npz": ".npz", "dcp": "", "orbax": ""}[storage]
+    return {"weights": f"weights{suffix}", "resume": f"resume{suffix}"}
+
+
 @contextmanager
-def saving(logger: Logger, bests: Sequence[BestCriterion[Any]], *, distributed: bool = False) -> Iterator[Path]:
+def saving(
+    logger: Logger, bests: Sequence[BestCriterion[Any]], *, storage: str, distributed: bool = False
+) -> Iterator[Path]:
     """Stage one epoch on shared disk and publish it only after all writers finish."""
     directory, reference = primary(
         distributed, lambda: (Path(mkdtemp(prefix="scm-")), logger.checkpoint_reference(f"checkpoint-{uuid4().hex}"))
@@ -58,9 +65,11 @@ def saving(logger: Logger, bests: Sequence[BestCriterion[Any]], *, distributed: 
             }
             for b in bests
         ]
-        (directory / "manifest.json").write_text(
-            json.dumps({"reference": reference, "bests": records}, allow_nan=False)
-        )
+        layout = _layout(storage)
+        if not all((directory / name).exists() for name in layout.values()):
+            raise ValueError(f"Incomplete {storage} checkpoint in {directory}.")
+        manifest = {"reference": reference, "format": storage, **layout, "bests": records}
+        (directory / "manifest.json").write_text(json.dumps(manifest, allow_nan=False))
         logger.publish_checkpoint(directory, reference)
         rmtree(directory)
 
@@ -74,11 +83,16 @@ def saving(logger: Logger, bests: Sequence[BestCriterion[Any]], *, distributed: 
 
 @contextmanager
 def loading(
-    logger: Logger, reference: str, bests: Sequence[BestCriterion[Any]], *, distributed: bool = False
-) -> Iterator[Path]:
+    logger: Logger,
+    reference: str,
+    bests: Sequence[BestCriterion[Any]],
+    *,
+    formats: tuple[str, ...],
+    distributed: bool = False,
+) -> Iterator[tuple[Path, str]]:
     """Download once, validate completion and restore matching criteria by name and direction."""
 
-    def fetch() -> tuple[Path, Path | None, list[dict[str, Any]]]:
+    def fetch() -> tuple[Path, Path | None, str, list[dict[str, Any]]]:
         path = Path(reference)
         staging = None
         if not path.exists():
@@ -86,12 +100,18 @@ def loading(
             path = logger.download_checkpoint(reference, staging)
         if not path.is_dir():
             raise ValueError(f"Expected a checkpoint directory at {path}.")
-        records = json.loads((path / "manifest.json").read_text())["bests"]
-        return path, staging, records
+        manifest = json.loads((path / "manifest.json").read_text())
+        storage = manifest.get("format")
+        if storage not in formats:
+            raise ValueError(f"Unexpected checkpoint format {storage!r}. Expected one of {formats}.")
+        for key, name in _layout(storage).items():
+            if manifest.get(key) != name or not (path / name).exists():
+                raise ValueError(f"Invalid {key} location for {storage} checkpoint at {path}.")
+        return path, staging, storage, manifest["bests"]
 
-    path, staging, records = primary(distributed, fetch)
+    path, staging, storage, records = primary(distributed, fetch)
     history = {(r["target"], r["mode"]): r for r in records}
-    yield path
+    yield path, storage
     for best in bests:
         if record := history.get((best.target, best.mode)):
             best.restore(record["value"], record["step"], record["reference"])

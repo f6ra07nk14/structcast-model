@@ -111,15 +111,17 @@ def test_mlflow_logger_satisfies_the_logger_protocol() -> None:
 
 def test_mlflow_checkpoint_keeps_shards_across_runs(mlflow_store: Any, tmp_path: Path) -> None:
     """Verify that a checkpoint can carry a complete directory of shards."""
-    with MLflowLogger(experiment="source") as source, saving(source, []) as directory:
+    with MLflowLogger(experiment="source") as source, saving(source, [], storage="dcp") as directory:
         run_id = mlflow_store.active_run().info.run_id
+        (directory / "resume").mkdir()
         (directory / "weights").mkdir()
+        (directory / "resume/state").touch()
         (directory / "weights/.metadata").write_bytes(b"index")
         (directory / "weights/part").write_bytes(b"shard")
     (checkpoint,) = mlflow_store.MlflowClient().list_artifacts(run_id)
     with (
         MLflowLogger(experiment="destination") as destination,
-        loading(destination, f"runs:/{run_id}/{checkpoint.path}", []) as downloaded,
+        loading(destination, f"runs:/{run_id}/{checkpoint.path}", [], formats=("dcp",)) as (downloaded, _),
     ):
         assert (downloaded / "weights/.metadata").read_bytes() == b"index"
         assert (downloaded / "weights/part").read_bytes() == b"shard"

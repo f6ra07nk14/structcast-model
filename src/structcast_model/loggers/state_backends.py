@@ -197,9 +197,9 @@ def save_checkpoint(directory: Path, states: Mapping[str, Any], *, orbax: bool) 
             KerasStateBackend().save(payload, directory, name)
 
 
-def load_checkpoint(directory: Path, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def load_checkpoint(directory: Path, target: Mapping[str, Any] | None = None, *, orbax: bool) -> dict[str, Any]:
     """Restore both halves of a checkpoint against the current JAX mesh when applicable."""
-    if (directory / "weights").is_dir():
+    if orbax:
         return {**load_orbax(directory / "weights", target), **load_orbax(directory / "resume", target)}
     backend = KerasStateBackend()
     return {**backend.load(directory / "weights.npz"), **backend.load(directory / "resume.npz")}

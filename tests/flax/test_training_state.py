@@ -116,7 +116,7 @@ class _RecordingLogger(NullLogger):
 
     def publish_checkpoint(self, directory: Path, reference: str) -> None:
         """Capture both payloads while the staged files still exist."""
-        self.states.append((load_checkpoint(directory), reference))
+        self.states.append((load_checkpoint(directory, orbax=True), reference))
 
     def log_metric(self, name: str, value: float, step: int) -> None:
         """Record a logged best value."""
@@ -133,7 +133,9 @@ class _StateLogger(NullLogger):
     def download_checkpoint(self, reference: str, directory: Path) -> Path:
         """Download a checkpoint with the saved state under test."""
         save_checkpoint(directory, self.state, orbax=True)
-        (directory / "manifest.json").write_text('{"bests": []}')
+        (directory / "manifest.json").write_text(
+            '{"bests": [], "format": "orbax", "weights": "weights", "resume": "resume"}'
+        )
         return directory
 
 

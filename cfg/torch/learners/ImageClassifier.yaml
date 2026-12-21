@@ -37,9 +37,7 @@ LEARNERS:
   - LOSS: ce_loss
     TRAINABLE_LAYERS: [model]
     NAME: optimizer
-    # A native torch.optim.AdamW (via create_opt's native engine), not a scheduler proxy like
-    # AdamWWithCosine: FSDP2's DCP checkpoint path refuses optimizers that are not real
-    # torch.optim.Optimizer instances, and this learner is the per-block FSDP2 example.
+    # The learner pairs AdamW with model parameters for checkpoint restore.
     OPTIMIZER:
       - _obj_
       - _addr_: structcast_model.torch.create_opt

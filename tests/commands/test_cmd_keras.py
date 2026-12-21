@@ -488,7 +488,10 @@ def test_train_end_to_end(tmp_path: Path, cli_runner: CliRunner, patterns: tuple
     artifacts = {artifact.path for artifact in MlflowClient().list_artifacts(run.info.run_id)}
     assert "arguments.yaml" in artifacts
     assert len([name for name in artifacts if name.startswith("checkpoint-")]) == 2
-    latest = max((tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path)["meta"]["epoch"])
+    latest = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"),
+        key=lambda path: load_checkpoint(path, orbax=False)["meta"]["epoch"],
+    )
     destination = tmp_path / "export.npz"
     exported = cli_runner.invoke(app, ["export", str(latest), str(destination)])
     assert exported.exit_code == 0, exported.exception
@@ -670,7 +673,7 @@ def test_train_records_the_backend_that_wrote_the_state(
     _train(cli_runner, patterns, tmp_path, experiment="keras-state", epochs=1)
 
     (saved,) = (tmp_path / "mlruns").rglob("checkpoint-*")
-    state = load_checkpoint(saved)
+    state = load_checkpoint(saved, orbax=False)
     meta = state["meta"]
     assert {key: meta[key] for key in ("epoch", "step", "update", "backend", "seed")} == {
         "epoch": 1,
@@ -1091,7 +1094,10 @@ def test_train_resumes_from_a_saved_training_state(
 ) -> None:
     """--resume continues at the epoch after the saved one, with the state the first run left."""
     _train(cli_runner, patterns, tmp_path, experiment="keras-resume", epochs=2)
-    state = max((tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path)["meta"]["epoch"])
+    state = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"),
+        key=lambda path: load_checkpoint(path, orbax=False)["meta"]["epoch"],
+    )
 
     with caplog.at_level(logging.INFO, logger="structcast_model.keras.trainer"):
         _train(

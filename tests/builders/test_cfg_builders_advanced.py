@@ -500,12 +500,7 @@ def _ema_script(**ema: Any) -> str:
 def test_learner_emits_the_average_over_the_module_a_wrapper_holds() -> None:
     """An `AveragedModel` copies the live model before any sharding or optimizer construction.
 
-    Copying the DDP wrapper is not possible at all, and averaging is meant to happen over the weights
-    either way, so the average is built over what the wrapper holds. `multi_avg_fn` is what makes it
-    exponential: without it torch averages every Update equally, which is a different feature under
-    the same key. The build stays sharding-aware where it cannot work -- a DTensor parameter list is
-    one FSDP2 refuses to copy and one the averaging kernel refuses to blend -- and the average is
-    never trained, so it is put in eval mode once.
+    Use the inner module for DDP and blend local weights with the supplied averaging function.
     """
     script = _ema_script()
 

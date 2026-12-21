@@ -369,8 +369,8 @@ def export(source: Path = scm_args.checkpoint_source, destination: Path = scm_ar
     """Export a trusted local checkpoint as a CPU .pt mapping of model names to inference weights."""
     if destination.exists():
         raise FileExistsError(destination)
-    with loading(scm_loggers.NullLogger(), str(source), ()) as path:
-        if (path / "weights").is_dir():
+    with loading(scm_loggers.NullLogger(), str(source), (), formats=("pt", "dcp")) as (path, storage):
+        if storage == "dcp":
             format_utils.dcp_to_torch_save(path / "weights", destination)
         else:
             copyfile(path / "weights.pt", destination)
@@ -465,7 +465,7 @@ def train(  # noqa: PLR0913, PLR0917
         parser=path_or_any_parser,
         help=scm_args.object_pattern_help("the distributed strategy factory", "MyStrategy", call=False)
         + scm_args.PATH_FORM_HELP
-        + " The factory is called with the resolved device and local rank. Defaults to "
+        + " The factory receives device, local_rank, seed, resume, compile_kw and initializers. Defaults to "
         "DistributedDataParallelStrategy when a distributed environment is detected, otherwise SingleDeviceStrategy.",
     ),
 ) -> None:

@@ -64,7 +64,7 @@ compile_pattern: dict[str, Any] | None = scm_args.compile_option('"nnx.jit"')
 @app.command()
 def export(source: Path = scm_args.checkpoint_source, destination: Path = scm_args.export_destination) -> None:
     """Export named models as a standalone Orbax checkpoint without optimizer state."""
-    with loading(scm_loggers.NullLogger(), str(source), ()) as directory:
+    with loading(scm_loggers.NullLogger(), str(source), (), formats=("orbax",)) as (directory, _):
         copytree(directory / "weights" / "models", destination)
 
 

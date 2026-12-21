@@ -115,9 +115,11 @@ def test_offline_checkpoint_includes_manifest_and_shards(wandb_offline: Any, mon
             return publish(artifact)
 
         monkeypatch.setattr(run, "log_artifact", capture)
-        with saving(logger, []) as directory:
+        with saving(logger, [], storage="dcp") as directory:
+            (directory / "resume").mkdir()
             (directory / "weights").mkdir()
+            (directory / "resume/state").touch()
             (directory / "weights/.metadata").write_bytes(b"index")
             (directory / "weights/part").write_bytes(b"shard")
         assert not directory.exists()
-        assert entries == {"manifest.json", "weights/.metadata", "weights/part"}
+        assert entries == {"manifest.json", "resume/state", "weights/.metadata", "weights/part"}

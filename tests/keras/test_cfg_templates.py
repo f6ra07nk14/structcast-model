@@ -372,13 +372,7 @@ def test_the_showcase_validates_on_the_average_it_trains(tmp_path: Path) -> None
 
 
 def test_the_showcase_average_can_be_left_out_by_parameter(tmp_path: Path) -> None:
-    """The `ema` parameter exists for the torch twin, whose FSDP2 runs refuse an average outright.
-
-    Nothing on this backend refuses one, but the three templates are read side by side and a knob
-    spelled differently on each is a knob nobody trusts. Here it has to reach both EMA keywords and
-    only those: `ema_momentum` left behind alone would be Keras' own default and invisible, while an
-    accumulation window silently dropped with it would change what the run measures.
-    """
+    """Disabling EMA should preserve accumulation and validate the live model."""
     model = _model(tmp_path, "VisionTransformer", SHOWCASE_PARAMETERS, None)
     learner = _learner(tmp_path, "ImageClassifierShowcase", {"DEFAULT": {"ema": False}}, model=model)
 

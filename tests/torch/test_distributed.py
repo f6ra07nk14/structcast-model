@@ -5,9 +5,11 @@ from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
+import random
 from types import SimpleNamespace
 from typing import Any, cast
 
+import numpy as np
 import pytest
 from timm.layers import BatchNormAct2d, SyncBatchNormAct
 
@@ -1311,3 +1313,33 @@ def test_fsdp2_scheduler_resumes_native_moments_and_next_update(single_process_g
     step(live, proxy)
     step(fresh, clone)
     torch.testing.assert_close(strategy.state_dict(live), strategy.state_dict(fresh), rtol=0, atol=0)
+
+
+def _host_rng_worker(rank: int, rendezvous: str) -> None:
+    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        random.seed(rank)
+        np.random.seed(rank)
+        torch.manual_seed(rank)
+        for draw in (random.random, np.random.random):
+            with torch.device("meta"):
+                model = torch.nn.LayerNorm(4)
+            before = random.getstate(), np.random.get_state(), torch.get_rng_state()
+
+            def initialize(layer: torch.nn.Module, sample: Callable[[], float] = draw) -> bool:
+                layer.get_parameter("weight").fill_(sample())
+                return True
+
+            strategy = FullyShardedDataParallelStrategy(device="cpu", initializers={"model": initialize}, seed=42)
+            with pytest.raises(ValueError, match="deterministic initializer"):
+                strategy.prepare({"model": model}, {})
+            assert random.getstate() == before[0]
+            np.testing.assert_equal(np.random.get_state(), before[1])
+            assert torch.equal(torch.get_rng_state(), before[2])
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_sharded_initializer_rejects_host_rng_and_restores_training_streams(tmp_path: Path) -> None:
+    """Host-generated values passed to fill_ bypass Torch's random operator dispatch."""
+    torch.multiprocessing.spawn(_host_rng_worker, args=((tmp_path / "group").as_uri(),), nprocs=2)

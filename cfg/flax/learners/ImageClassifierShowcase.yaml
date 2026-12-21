@@ -41,8 +41,6 @@ OUTPUTS: [ce_loss, acc1, acc5]
 #    micro-step, by an eager call at the end of the host "training_step" -- a "flax.nnx.EMA"
 #    captured by the traced step raises "TraceContextError" under "nnx.jit" (REFERENCE.md, "EMA").
 #    "-p "DEFAULT: {ema: false}"" declares nothing and points the "INFERENCE_FLOW" back at "model".
-#    Nothing on this backend needs that -- it is the torch twin whose FSDP2 runs refuse an average by
-#    design -- but the knob is spelled the same way on all three templates.
 _jinja_yaml_: |-
   {% if ema %}
   EMA: {model: {decay: {{ema_decay}}}}

@@ -75,8 +75,6 @@ def _load(module_path: Any) -> ModuleType:
 def model(tmp_path_factory: pytest.TempPathFactory) -> torch.nn.Module:
     """Generate the `base` preset with drop path disabled, as `vit_base_patch16_224` has it."""
     module_path = tmp_path_factory.mktemp("generated") / "vision_transformer.py"
-    # The override must name the size group: a SHARED value never reaches a group scope whose own
-    # parameters define the same name, so a bare SHARED override silently keeps the 0.1 ramp.
     TorchBuilder.from_path(MODEL_YAML)(parameters={"SHARED": {"drop_path_rate": 0.0}, "base": {}})(module_path)
     torch.manual_seed(0)
     return _load(module_path).Model().eval()
@@ -396,17 +394,10 @@ def test_the_showcase_learner_adds_the_scaler_only_for_the_float16_precision(
     assert "torch.amp.GradScaler(device=device_type)" in scripts["float16"]
 
 
-def test_the_showcase_drops_its_average_for_a_run_that_shards(
+def test_the_showcase_can_omit_ema_for_an_already_sharded_model(
     tmp_path_factory: pytest.TempPathFactory, single_process_gloo: None
 ) -> None:
-    """A sharding run refuses an EMA by design, so the showcase has to be able to leave it out.
-
-    A DTensor parameter list is one FSDP2 refuses to copy and one the averaging kernel refuses to
-    blend, which the generated learner turns into its own `__init__` failure -- so a template that
-    declared `EMA` unconditionally could not run its other three features under FSDP2 or tensor
-    parallelism at all. `ema: false` is the switch, and what it has to produce is a learner a sharded
-    model can enter, validating over `model` rather than over an average that no longer exists.
-    """
+    """Disable EMA when passing a model that has already been sharded without a shadow."""
     generated = tmp_path_factory.mktemp("no_ema")
     model = fully_shard(_showcase_model(generated, True))
     image, label = torch.randn(4, 3, 16, 16), torch.tensor([0, 1, 2, 3])
