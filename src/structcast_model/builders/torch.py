@@ -246,9 +246,9 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         for inputs, output, layer in units:
             line = self._get_regular_step(inputs, output, layer)
             loads, stored = statement_names(line)
-            external += [n for n in loads - local if n not in external]
+            external += [n for n in loads if n not in local and n not in external]
             stores += [n for n in stored if n not in local]
-            local |= stored
+            local.update(stored)
             if layer in self.models:
                 counts[layer] += 1
             lines.append((line, layer))
@@ -325,7 +325,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                 else f"{mixed_precision_name}.scale({scaled}).backward({backward_kwargs})"
             )
             params = ["__need_update__", *[n for n in info["external"] if n in available], "**kwargs"]
-            needed = {loss} | set(self.outputs) | statement_names(backward_line)[0]
+            needed = {loss, *self.outputs, *statement_names(backward_line)[0]}
             needed |= {n for later in infos[i + 1 :] for n in later["external"]}
             returns = [n for n in info["stores"] if n in needed]
             function_name = f"_flow_{optimizer_name}"
@@ -408,7 +408,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         for unit in self.flow:
             if isinstance(unit, OptimizerSegment):
                 continue
-            if shared := sorted(statement_names(self._get_regular_step(*unit))[0] & shadows):
+            if shared := [n for n in statement_names(self._get_regular_step(*unit))[0] if n in shadows]:
                 raise SpecError(
                     f'The training FLOW reads "{shared[0]}", the exponential moving average of a model: the '
                     "average is a copy the optimizers never touch, and differentiating it trains nothing. "

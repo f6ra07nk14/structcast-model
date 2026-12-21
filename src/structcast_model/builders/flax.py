@@ -454,23 +454,23 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
             owned = segment.trainable_layers
             body = [self._get_regular_step(i, o, L) for i, o, L in units]
             analysis = [statement_names(line) for line in body]
-            read = unique([name for loads, _ in analysis for name in sorted(loads)])
+            read = unique([name for loads, _ in analysis for name in loads])
             models = [*owned, *[name for name in read if name in self.models and name not in owned]]
             stores = unique([name for _, output, _ in units for name in self.stored_names(output)])
             passed: list[str] = []
             bound = set(models)
             deferred = set(stores) - bound
             for loads, stored in analysis:
-                fresh = sorted((loads & available) - bound)
+                fresh = [name for name in loads if name in available and name not in bound]
                 passed += fresh
                 bound |= set(fresh)
-                if shadowed := sorted(loads & (deferred - bound)):
+                if shadowed := [name for name in loads if name in deferred and name not in bound]:
                     raise SpecError(
                         f'Optimizer "{segment.optimizer}" reads "{shadowed[0]}" before its own FLOW stores it. '
                         "A Flax segment is one function, so a name it stores is local to the whole "
                         "segment: compute the value before it is read, or give one of the two another name."
                     )
-                bound |= stored
+                bound.update(stored)
             bodies.append((models, passed, body, stores))
             available |= set(stores)
         return bodies
@@ -567,13 +567,13 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
         deferred = {name for _, output, _ in self.inference_flow for name in self.stored_names(output)} - parameters
         for line in lines:
             loads, stored = statement_names(line)
-            if shadowed := sorted(loads & deferred):
+            if shadowed := [name for name in loads if name in deferred]:
                 raise SpecError(
                     f'INFERENCE_FLOW reads "{shadowed[0]}" before it stores it. The Flax inference step is one '
                     "function, so a name its flow stores is local to the whole step: compute the value before it "
                     "is read, or give one of the two another name."
                 )
-            deferred -= stored
+            deferred.difference_update(stored)
         return [*lines, f"return {self._forward_outputs}"]
 
     def _reject_reserved_names(self) -> None:
@@ -597,7 +597,7 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
         for unit in self.flow:
             if isinstance(unit, OptimizerSegment):
                 continue
-            if shared := sorted(statement_names(self._get_regular_step(*unit))[0] & set(shadows)):
+            if shared := [name for name in statement_names(self._get_regular_step(*unit))[0] if name in shadows]:
                 raise SpecError(
                     f'The training FLOW reads "{shared[0]}", the exponential moving average of a model: the '
                     "average is a copy the optimizers never touch, and differentiating it trains nothing. "

@@ -532,13 +532,13 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
             bound = set(self.inputs)
             for line in body:
                 loads, stores = statement_names(line)
-                if unbound := sorted(loads & (elsewhere - bound)):
+                if unbound := [name for name in loads if name in elsewhere and name not in bound]:
                     raise SpecError(
                         f'Optimizer "{segment.optimizer}" reads "{unbound[0]}" before its own FLOW stores it. '
                         "A Keras segment is one function the backend adapter calls on the batch alone, so each "
                         "segment has to compute every value it reads: move that step into this segment's FLOW."
                     )
-                bound |= stores
+                bound.update(stores)
             criteria = ", ".join(f"{name!r}: {name}" for name in self._criteria[segment.optimizer])
             body.append(f"return {segment.loss}, {{{criteria}}}")
             lines.append(f"def _flow_{segment.optimizer}({self._flow_parameters}):")
