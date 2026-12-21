@@ -2,6 +2,8 @@
 
 > **Amendment, 2026-12-21.** Torch strategies receive compile settings at construction. The generated learner accepts a keyword-only `__strategy__` and prepares models before binding flow closures and optimizers. Preserve shared BatchNorm aliases. Protect setup through teardown and report coordinated I/O failures before dependent collectives.
 
+> **Amendment, 2026-12-21.** The `torch-cpu`, `torch-cu118`, `keras-torch-cpu` and `keras-torch-cu118` extras now declare `torch>=2.5.0` (with `torchvision>=0.20.0`), because the Torch runtime imports `DTensor` and the checkpoint `format_utils` at module level. `FullyShardedDataParallelStrategy` still requires torch >= 2.6 and keeps its `ImportError` guard. This replaces the `>=2.0.0` floor in "torch floor stays; FSDP2 is import-guarded" below.
+
 > **Amended by ADR-0022.** The strategy set grows beyond the three named here (tensor-parallel and
 > the FSDP2+TP combination), and the protocol gains `data_rank`/`data_world_size` — added under
 > this ADR's own rule, for the demonstrated defect that a TP group must consume one batch and one

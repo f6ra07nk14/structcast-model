@@ -447,7 +447,7 @@ One learner per framework turns every field above on at once over the shipped Vi
 | ------- | -------- | ------- |
 | [`cfg/torch/learners/ImageClassifierShowcase.yaml`](cfg/torch/learners/ImageClassifierShowcase.yaml) | `ACCUMULATE_GRADIENTS`, `MIXED_PRECISION_TYPE` (and `MIXED_PRECISION` when that type is `float16`), `EMA` | `-p "SHARED: {gradient_checkpointing: true}"` |
 | [`cfg/flax/learners/ImageClassifierShowcase.yaml`](cfg/flax/learners/ImageClassifierShowcase.yaml) | `optax.MultiSteps`, `EMA` | `-p "SHARED: {gradient_checkpointing: true}"` |
-| [`cfg/keras/learners/ImageClassifierShowcase.yaml`](cfg/keras/learners/ImageClassifierShowcase.yaml) | `gradient_accumulation_steps`, `MIXED_PRECISION`/`MIXED_PRECISION_TYPE`, `use_ema` | `-p "SHARED: {gradient_checkpointing: true}" -p "SHARED: {drop_path_rate: 0.0}"` |
+| [`cfg/keras/learners/ImageClassifierShowcase.yaml`](cfg/keras/learners/ImageClassifierShowcase.yaml) | `gradient_accumulation_steps`, `MIXED_PRECISION`/`MIXED_PRECISION_TYPE`, `use_ema` | `-p "SHARED: {gradient_checkpointing: true, drop_path_rate: 0.0}"` |
 
 Use `-p "DEFAULT: {ema: false}"` to disable averaging in a showcase learner. In Torch and Flax a false entry in the EMA mapping disables that shadow. Remove any references to disabled shadows from inference flows.
 
@@ -732,7 +732,7 @@ Fields: `target` (str), `mode` (`"min"` or `"max"`, default `"min"`), `callbacks
 
 ## API Reference: `trainer.py`
 
-[`src/structcast_model/torch/trainer.py`](src/structcast_model/torch/trainer.py) contains the PyTorch-specific runtime layer. The `DistributedStrategy` implementations it saves states through live in [`src/structcast_model/torch/distributed.py`](src/structcast_model/torch/distributed.py) — `SingleDeviceStrategy`, `DistributedDataParallelStrategy`, `FullyShardedDataParallelStrategy` (FSDP2, `torch>=2.6`), `TensorParallelStrategy` (`torch>=2.4`), and `FullyShardedTensorParallelStrategy`, which combines the last two — together with `sync_gate(model, armed)`, the per-call gradient-synchronization gate the generated learners use.
+[`src/structcast_model/torch/trainer.py`](src/structcast_model/torch/trainer.py) contains the PyTorch-specific runtime layer. The `DistributedStrategy` implementations it saves states through live in [`src/structcast_model/torch/distributed.py`](src/structcast_model/torch/distributed.py) — `SingleDeviceStrategy`, `DistributedDataParallelStrategy`, `FullyShardedDataParallelStrategy` (FSDP2, `torch>=2.6`), `TensorParallelStrategy`, and `FullyShardedTensorParallelStrategy`, which combines the last two — together with `sync_gate(model, armed)`, the per-call gradient-synchronization gate the generated learners use.
 
 The two tensor-parallel strategies take a `parallel_modules` plan: ordered `(glob over named_modules() paths, style)` pairs, the globs being `shard_modules`' (`*` and `?` never cross a `.`), the first pair matching a path winning. A style is one of `PARALLEL_STYLES` — `"column"` (`ColwiseParallel`), `"row"` (`RowwiseParallel`), `"sequence"` (`SequenceParallel`), `"column_heads"` (`ColwiseParallel(use_local_output=False)`, whose output stays a `DTensor` for an attention head reshape to see the sharded head count) — or any `ParallelStyle` instance, written as an object pattern inside the strategy pattern. A pattern matching no module in any model is refused as a typo, and a tied parameter landing in two matched modules is refused before anything is parallelized, exactly as `shard_modules` does. `TensorParallelStrategy` builds a one-dimensional mesh over every rank; `FullyShardedTensorParallelStrategy` builds a two-dimensional `(dp, tp)` one, applies the plan on the `tp` submesh first and `fully_shard` on the `dp` submesh after — torchtitan's order — and is what `tensor_parallel_size` sizes. `loss_parallel` is out of scope. A plan converts only the modules it names, so the parameters of everything else — a patch embedding, a class token, the norms, the head — stay plain tensors in the same parameter group, and torch's multi-tensor optimizer path refuses to fuse a group holding both kinds (`aten._foreach_lerp_.Scalar got mixed torch.Tensor and DTensor`, on the first `optimizer.step()`). `scm torch train` therefore runs `split_mixed_param_groups(optimizer)` over every learner optimizer right after the learner is built and before any resume, splitting a mixed group into one subgroup per kind with the same hyperparameters and the same parameter order — arithmetically a no-op, since grouping decides only which updates are fused into one kernel call, but it does mean a tensor-parallel run reports more groups in `param_groups.yaml` and in the `<optimizer>_group<i>_weight_decay` metrics than the same learner does on one device. A group that is already uniform is left untouched, so every other run is unaffected.
 
@@ -829,6 +829,13 @@ with `publish_checkpoint` and retrieves it through `download_checkpoint`. MLflow
 For inference use `scm torch export`, `scm flax export` or `scm keras export` with a local
 checkpoint and an unused output path.
 
+A Keras resume on the TensorFlow backend with a different replica count than the checkpoint, including
+a `single` checkpoint on a multi-replica `dp` run and the reverse, is refused with
+`ValueError: Restoring TensorFlow replica-local state requires the saved replica count.`, because
+replica-local state such as `BatchNormalization` moving statistics would otherwise become inconsistent.
+On TensorFlow with `dp` and `BatchNormalization(synchronized=False)`, the Keras default, the inference weights hold
+replica 0's statistics, as a native Keras/TensorFlow save does, and the resume data keeps the other replicas'.
+
 The independent `log_state_dict` and `fetch_training_state` methods serialize individual files
 through the logger's `StateBackend`. The Torch, Flax and Keras backends for those methods use
 `.pt`, `.tar.gz` and `.npz` files respectively.
@@ -866,7 +873,7 @@ provider = TimmDataProvider(training=training_wrapper, validation=validation_wra
 
 **`get_learning_rate(optimizer)`** — Returns the learning rate an `nnx.Optimizer`'s state currently reports, as a float32 scalar. Optax stores no rate of its own — a constant lives in the update closure, and a schedule leaves only its step count behind — so the rate is readable only when the transformation was built through [`optax.inject_hyperparams`](https://optax.readthedocs.io/en/latest/api/utilities.html#optax.inject_hyperparams), which is why `FlaxLearnerBuilder` wraps the factory carrying `learning_rate` in it. The walk is a pure pytree traversal, so calling it inside a traced training step compiles to a reference to the state array rather than to a host read. The result is NaN when the chain injects no rate at all, or several of them, since neither case names a single rate to report.
 
-**`unwrap_variables(tree)`** — Returns the pytree with every `flax.nnx.Variable` leaf replaced by the value it holds, so a state can be filtered or serialized by value. It is `nnx.as_pure` written out by hand: the supported flax floor, 0.12.6, still calls that function `nnx.pure`, and one walk here keeps a single code path across the whole supported range.
+**`unwrap_variables(tree)`** — Returns the pytree with every `flax.nnx.Variable` leaf replaced by the value it holds, so a state can be filtered or serialized by value. It is the `Variable`-leaf tree walk of `nnx.as_pure`, as one `jax.tree.map`: it was written by hand when the supported flax floor, 0.12.6, still called that function `nnx.pure`, and it is kept as a stable local function.
 
 **`no_weight_decay_mask(*regexes)`** — Returns the mask callable `optax.adamw(mask=...)` and `optax.masked` consume: it maps a parameter tree to a same-structure tree of booleans, `False` where the leaf's dotted path (`"encoder.bias"`) matches any of the regexes. The match is a search, not an anchor, so a plain `"bias"` exempts every bias in the tree.
 
