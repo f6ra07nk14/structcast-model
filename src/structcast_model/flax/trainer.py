@@ -2,14 +2,17 @@
 
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from logging import getLogger
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import jax
 import jax.numpy as jnp
 from jax.typing import DTypeLike
 import numpy as np
+import orbax.checkpoint as ocp
 from pydantic import TypeAdapter, ValidationError
 
 from flax import nnx
@@ -280,6 +283,25 @@ class FlaxTrainingStateSaver:
             save_checkpoint(directory, states, orbax=True)
 
 
+def _restore_target(directory: Path, live: dict[str, Any]) -> dict[str, Any]:
+    """Shape the restore target's models like the saved ones, which a strict Orbax restore requires.
+
+    A saved model the learner still declares restores onto its live layout. One it no longer declares
+    -- an `EMA` shadow switched off since -- is read back to host memory and never loaded, as Torch
+    loads only the live models. One only the learner declares is left out, so `load_state_dict`
+    refuses it by name.
+    """
+    with closing(ocp.StandardCheckpointHandler()) as handler:
+        saved = handler.metadata((directory / "weights" / "models").resolve()).tree
+    models = live["models"]
+    # An ndarray leaf restores the saved array to host whatever the mesh it was written from.
+    live["models"] = {
+        name: models[name] if name in models else jax.tree.map(lambda leaf: np.empty(0, leaf.dtype), tree)
+        for name, tree in saved.items()
+    }
+    return live
+
+
 def restore_training_state(
     *,
     resume: str,
@@ -317,7 +339,8 @@ def restore_training_state(
         int: The epoch to continue at: the saved one plus one.
     """
     with loading(logger, resume, bests, formats=("orbax",)) as (directory, _):
-        saved_state = load_checkpoint(directory, strategy.checkpoint_state(models, learner.optimizers), orbax=True)
+        target = _restore_target(directory, strategy.checkpoint_state(models, learner.optimizers))
+        saved_state = load_checkpoint(directory, target, orbax=True)
         meta = saved_state["meta"]
         epoch, steps, updates = int(meta["epoch"]), int(meta["step"]), int(meta["update"])
         scales = {}
