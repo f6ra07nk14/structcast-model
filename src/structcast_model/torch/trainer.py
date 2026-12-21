@@ -1,17 +1,25 @@
 """Trainer for PyTorch models."""
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import TypeAdapter, ValidationError
+import torch.distributed.checkpoint as dcp
 
+from structcast_model import checkpoints
 from structcast_model.base_trainer import BaseInfo, BaseTrainer, BestCriterion, Learner
 from structcast_model.builders.schema import TensorSpec, TensorSpecTree
 from structcast_model.loggers.base import Logger
-from structcast_model.torch.distributed import DistributedStrategy, initial_distributed_env
+from structcast_model.torch.distributed import (
+    DistributedStrategy,
+    FullyShardedDataParallelStrategy,
+    TensorParallelStrategy,
+    initial_distributed_env,
+)
 from structcast_model.torch.layers.criteria_tracker import CriteriaTracker
 from structcast_model.torch.types import Tensor
 from structcast_model.torch.utils import get_torch_device, get_torch_device_type
@@ -58,7 +66,11 @@ def create_torch_inputs(shape: Any, *, batch_size: int = 1) -> Any:
             float_default=torch.rand,
             int_default=torch.zeros,
         )
-        return initializer((batch_size, *node.SHAPE), dtype=DTYPES[node.DTYPE])
+        dtype = DTYPES[node.DTYPE]
+        if torch.get_default_device().type == "meta" and dtype in (torch.float16, torch.bfloat16):
+            # Meta kernels infer shapes without an autocast backend.
+            dtype = torch.float32
+        return initializer((batch_size, *node.SHAPE), dtype=dtype)
     if isinstance(node, Mapping):
         return {k: create_torch_inputs(v, batch_size=batch_size) for k, v in node.items()}
     return [create_torch_inputs(v, batch_size=batch_size) for v in node]
@@ -196,73 +208,78 @@ class TorchTrainer(BaseTrainer[torch.nn.Module]):
 
 @dataclass(kw_only=True, slots=True)
 class TorchBestCriterion(BestCriterion[torch.nn.Module]):
-    """A callback to track the best criterion during training or validation for PyTorch models."""
-
-    @classmethod
-    def from_criteria(
-        cls,
-        higher_criteria: Sequence[str],
-        lower_criteria: Sequence[str],
-        save_criteria: Collection[str],
-        logger: Logger,
-        strategy: DistributedStrategy,
-    ) -> list[Self]:
-        """Build one monitor per criterion, each logging its best value through *logger*.
-
-        Criteria named in *save_criteria* also save the model states that reached the best value,
-        produced through *strategy*. Ranks that write nothing pass a :class:`NullLogger`.
-        """
-        monitors: list[Self] = []
-        for target in higher_criteria:
-            best = cls(target=target, mode="max")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        for target in lower_criteria:
-            best = cls(target=target, mode="min")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        return monitors
+    """Track the best training or validation criterion for Torch models."""
 
 
-@dataclass(kw_only=True, slots=True)
-class _BestLogger:
-    """Log the best value of a criterion, and save the models that reached it when asked to."""
-
-    logger: Logger
-    """The logger the best values and model states are written through; a NullLogger on non-writing ranks."""
-
-    save: bool
-    """Whether to also save the model states that reached the best value."""
-
-    strategy: DistributedStrategy
-    """The strategy producing the model states to save."""
-
-    def on_best(self, info: BaseInfo[torch.nn.Module], best: BestCriterion[torch.nn.Module]) -> None:
-        """Log the best value, and save the states of the info's models when this epoch reached it."""
-        name = f"best_{best.target}"
-        self.logger.log_metric(name, best.value, step=info.epoch)
-        if self.save and info.step == best.step:
-            self.logger.log_state_dict(self.strategy.state_dict(dict(info.models))["models"], name)
+def _inference_models(models: Mapping[str, torch.nn.Module]) -> dict[str, torch.nn.Module]:
+    """Store averaged weights under the same keys as an unwrapped inference model."""
+    return {
+        name: model.module if isinstance(model, torch.optim.swa_utils.AveragedModel) else model
+        for name, model in models.items()
+    }
 
 
 @dataclass(kw_only=True, slots=True)
 class TrainingStateSaver:
-    """Callback saving models, optimizers, grad scalers, and loop counters through a logger."""
+    """Publish one set of inference weights and its matching resume data per epoch."""
 
     logger: Logger
-    """The logger the training-state artifacts are written through; a NullLogger on non-writing ranks."""
-
     strategy: DistributedStrategy
-    """The strategy producing the model and optimizer states to save."""
+    bests: Sequence[TorchBestCriterion] = ()
+    dcp: bool | None = None
 
     def on_epoch_end(self, info: BaseInfo[torch.nn.Module]) -> None:
-        """Save the full training state of the finished epoch, so a run can be resumed from it."""
+        """Gather full tensors or save shards collectively on the node's shared filesystem."""
         learner = cast("TorchTrainer", info).learner
-        states = self.strategy.state_dict(dict(info.models), learner.optimizers, learner.optimizer_models)
-        states.setdefault("optimizers", {})
+        distributed = torch.distributed.is_initialized()
+        sharded = (
+            self.dcp
+            if self.dcp is not None
+            else isinstance(self.strategy, (FullyShardedDataParallelStrategy, TensorParallelStrategy))
+        )
+        models = dict(info.models)
+        states = self.strategy.state_dict(
+            _inference_models(models), learner.optimizers, learner.optimizer_models, sharded=sharded
+        )
+        weights = states.pop("models")
+        states["n_averaged"] = {
+            name: int(m.n_averaged) for name, m in models.items() if isinstance(m, torch.optim.swa_utils.AveragedModel)
+        }
         states["grad_scalers"] = {n: s.state_dict() for n, s in getattr(learner, "grad_scalers", {}).items()}
         states["meta"] = {"epoch": info.epoch, "step": info.step, "update": info.update}
-        self.logger.log_state_dict(states, "training_state")
+        with checkpoints.saving(self.logger, self.bests, distributed=distributed) as path:
+            if sharded:
+                dcp.save(weights, checkpoint_id=path / "weights")
+                dcp.save(states.pop("optimizers"), checkpoint_id=path / "resume")
+                checkpoints.primary(distributed, lambda: torch.save(states, path / "resume" / "trainer.pt"))
+            else:
+                checkpoints.primary(distributed, lambda: torch.save(weights, path / "weights.pt"))
+                checkpoints.primary(distributed, lambda: torch.save(states, path / "resume.pt"))
+
+
+def _read_checkpoint(
+    path: Path,
+    strategy: DistributedStrategy,
+    models: Mapping[str, torch.nn.Module],
+    learner: Learner[torch.nn.Module],
+) -> dict[str, Any]:
+    """Read full files by memory mapping them on each rank, or load DCP into the current layout."""
+    weights = _inference_models(models)
+    sharded = (path / "weights").is_dir()
+    if sharded:
+        state = torch.load(path / "resume" / "trainer.pt", map_location="cpu", weights_only=True)
+        target = strategy.state_dict(weights, learner.optimizers, learner.optimizer_models, sharded=True)
+        dcp.load(target["models"], checkpoint_id=path / "weights")
+        dcp.load(target["optimizers"], checkpoint_id=path / "resume")
+        state.update(models=target["models"], optimizers=target["optimizers"])
+    else:
+        state = torch.load(path / "resume.pt", mmap=True, map_location="cpu", weights_only=True)
+        state["models"] = torch.load(path / "weights.pt", mmap=True, map_location="cpu", weights_only=True)
+    strategy.load_state_dict(weights, learner.optimizers, learner.optimizer_models, state, shared=True, sharded=sharded)
+    for name, model in models.items():
+        if isinstance(model, torch.optim.swa_utils.AveragedModel):
+            model.n_averaged.fill_(state["n_averaged"][name])
+    return state
 
 
 def restore_training_state(
@@ -274,28 +291,11 @@ def restore_training_state(
     start_epoch: int,
     logger: Logger,
     is_main: bool = True,
+    bests: Sequence[TorchBestCriterion] = (),
 ) -> int:
-    """Load the resumed state into the models, optimizers and gradient scalers, and return the epoch to continue at.
-
-    The saved epoch wins over *start_epoch*. The logger owns the reference format
-    and only rank 0 holds a real one: the `NullLogger` ranks fetch nothing and take the state from
-    the strategy's broadcast.
-
-    Args:
-        resume (str): The training state reference, in whatever form *logger* accepts.
-        strategy (DistributedStrategy): The strategy loading the state into the live modules.
-        models (Mapping[str, torch.nn.Module]): The live models to restore into.
-        learner (Learner[torch.nn.Module]): The learner owning the optimizers and gradient scalers to restore into.
-        start_epoch (int): The epoch the command line asked for, reported when the state overrides it.
-        logger (Logger): The logger the state is fetched through.
-        is_main (bool): Whether this process logs the override message.
-
-    Returns:
-        int: The epoch to continue at: the saved one plus one.
-    """
-    state = strategy.load_state_dict(
-        models, learner.optimizers, learner.optimizer_models, logger.fetch_training_state(resume)
-    )
+    """Download a completed checkpoint once, restore all ranks and return the next epoch."""
+    with checkpoints.loading(logger, resume, bests, distributed=torch.distributed.is_initialized()) as path:
+        state = _read_checkpoint(path, strategy, models, learner)
     for scaler_name, scaler in getattr(learner, "grad_scalers", {}).items():
         if state.get("grad_scalers", {}).get(scaler_name):
             scaler.load_state_dict(state["grad_scalers"][scaler_name])

@@ -2,18 +2,21 @@
 
 from collections import OrderedDict
 from functools import partial
+from inspect import signature
 import os
 from pathlib import Path
 import random
+from shutil import copyfile
 import sys
 from time import time
 import traceback
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from structcast.utils.base import dump_yaml_to_string
 from typer import Argument, Option, Typer
 
 import structcast_model as scm
+from structcast_model.checkpoints import loading
 import structcast_model.commands.shared_args as scm_args
 from structcast_model.commands.utils import (
     check_gpu_memory_fraction,
@@ -31,6 +34,7 @@ if TYPE_CHECKING:
     import numpy as np
     import ptflops
     from structcast.core import instantiator
+    from torch.distributed.checkpoint import format_utils
 
     from structcast_model.builders import torch as torch_builder
     import torch
@@ -43,6 +47,7 @@ else:
     instantiator = LazyModuleImporter("structcast.core.instantiator")
     torch_builder = LazyModuleImporter("structcast_model.builders.torch")
     torch = LazyModuleImporter("torch")
+    format_utils = LazyModuleImporter("torch.distributed.checkpoint.format_utils")
 
 
 app = Typer(no_args_is_help=True)
@@ -282,54 +287,51 @@ def _cap_gpu_memory(device: str, fraction: float | None) -> None:
 
 
 def _resolve_strategy(
-    strategy_pattern: Any, device: str, local_rank: int, distributed: bool
+    strategy_pattern: Any, device: str, local_rank: int, distributed: bool, **settings: Any
 ) -> "scm_torch.DistributedStrategy":
     """Resolve the run's strategy: an explicit pattern wins, then DDP when distributed, else single-device."""
     if strategy_pattern is not None:
-        return instantiate_object(strategy_pattern)(device=device, local_rank=local_rank)
+        return instantiate_object(strategy_pattern)(device=device, local_rank=local_rank, **settings)
     if distributed:
-        return scm_torch.DistributedDataParallelStrategy(device=device, local_rank=local_rank)
-    return scm_torch.SingleDeviceStrategy(device=device, local_rank=local_rank)
+        return scm_torch.DistributedDataParallelStrategy(device=device, local_rank=local_rank, **settings)
+    return scm_torch.SingleDeviceStrategy(device=device, local_rank=local_rank, **settings)
 
 
 def _assemble_learner(
     *,
     model_patterns: list[dict],
     input_shapes: dict[str, Any],
-    initializers: dict[str, Any],
-    resume: str | None,
     strategy: "scm_torch.DistributedStrategy",
-    compile_kw: dict[str, Any] | None,
     learner_pattern: Any,
     learner_outputs: list[str] | None,
     device: str,
     distributed: bool,
-    is_main: bool,
 ) -> tuple["OrderedDict[str, torch.nn.Module]", "scm.Learner[torch.nn.Module]", list[str], "scm_torch.TorchTracker"]:
-    """Instantiate, initialize, compile and wrap the models, then build the learner and its tracker."""
-    with torch.device(device):
+    """Resolve lazy shapes before a strategy prepares models for optimizer construction."""
+    with torch.device(strategy.initialization_device):
         models = _instantiate_models(model_patterns)
         input_shapes = scm_torch.resolve_input_shapes(models, input_shapes) or {}
         scm_torch.initial_model(models, input_shapes)
-        if is_main and resume is None:
-            for model_name, model in models.items():
-                if model_name in initializers:
-                    model.apply(initializers[model_name])
-        if resume is None:
-            strategy.sync_initial_weights(models)
-        models = OrderedDict((n, strategy.compile(m, compile_kw)) for n, m in models.items())
-        models = strategy.wrap(models)
+        for name, model in models.items():
+            if any(torch.nn.parameter.is_lazy(t) for t in (*model.parameters(), *model.buffers())):
+                raise ValueError(f'Model "{name}" still has lazy state. Supply input shapes for initialization.')
+    with torch.device(device):
         factory = instantiate_object(learner_pattern)
-        learner = factory(**models)
-        for optimizer in learner.optimizers.values():
-            scm_torch.split_mixed_param_groups(optimizer)
+        if "__strategy__" in signature(factory).parameters:
+            learner = factory(**models, __strategy__=strategy)
+            models = OrderedDict((name, learner.models[name]) for name in models)
+        else:
+            models = strategy.prepare(models, {})
+            learner = factory(**models)
+            for optimizer in learner.optimizers.values():
+                scm_torch.split_mixed_param_groups(optimizer)
         learner_outputs = get_module_outputs(learner, learner_outputs, "learner")
         tracker = scm_torch.TorchTracker.from_criteria(
-            learner_outputs, partial(strategy.compile, compile_kw=compile_kw), distributed
+            learner_outputs, partial(strategy.compile, compile_kw=strategy.compile_kw), distributed
         )
     if not distributed:
         for flow_name in list(learner.flow_functions):
-            setattr(learner, flow_name, strategy.compile(getattr(learner, flow_name), compile_kw))
+            setattr(learner, flow_name, strategy.compile(getattr(learner, flow_name), strategy.compile_kw))
     return models, learner, learner_outputs, tracker
 
 
@@ -339,18 +341,14 @@ def _build_callbacks(
     provider: "scm.SimpleDataProvider",
     strategy: "scm_torch.DistributedStrategy",
     learner_outputs: list[str],
-    higher_criteria: list[str],
-    lower_criteria: list[str],
-    save_criteria: list[str],
+    bests: list["scm_torch.TorchBestCriterion"],
+    dcp: bool | None,
     logger: "scm_loggers.Logger",
     ci: bool,
     is_main: bool,
 ) -> None:
     """Install the logger and the saver/best/display callbacks on the trainer."""
-    saver = scm_torch.TrainingStateSaver(logger=logger, strategy=strategy)
-    bests = scm_torch.TorchBestCriterion.from_criteria(
-        higher_criteria, lower_criteria, save_criteria, logger=logger, strategy=strategy
-    )
+    saver = scm_torch.TrainingStateSaver(logger=logger, strategy=strategy, bests=bests, dcp=dcp)
     display: list[object] = []
     if is_main:
         display.append(
@@ -363,7 +361,19 @@ def _build_callbacks(
                 validation_criteria=[f"{trainer.validation_prefix}{n}" for n in learner_outputs],
             )
         )
-    trainer.callbacks = [*display, logger, saver, *bests]
+    trainer.callbacks = [*display, logger, *bests, saver]
+
+
+@app.command()
+def export(source: Path = scm_args.checkpoint_source, destination: Path = scm_args.export_destination) -> None:
+    """Export a trusted local checkpoint as a CPU .pt mapping of model names to inference weights."""
+    if destination.exists():
+        raise FileExistsError(destination)
+    with loading(scm_loggers.NullLogger(), str(source), ()) as path:
+        if (path / "weights").is_dir():
+            format_utils.dcp_to_torch_save(path / "weights", destination)
+        else:
+            copyfile(path / "weights.pt", destination)
 
 
 @app.command()
@@ -382,8 +392,9 @@ def train(  # noqa: PLR0913, PLR0917
         parser=dict_parser,
         help=scm_args.object_pattern_help("the initializer", "initialize_fn", keyed=True, call=False)
         + " Key each pattern by one of the model names given as positional arguments; a key matching no model is "
-        "ignored. Each initializer is applied to every submodule of its model on rank 0 and broadcast to the other "
-        "ranks, and the whole option is skipped when --resume is given, because the loaded state would overwrite it.",
+        "ignored. Replicated models use rank 0 initialization and broadcast. Sharded models call the initializer "
+        "on each rank after reset_parameters. Return True to confirm complete initialization of a module's direct "
+        "parameters and buffers. Resume initializes only nonpersistent state on deferred models.",
     ),
     shapes: list[dict] | None = scm_args.shapes_option(
         SHAPES_HELP
@@ -415,8 +426,15 @@ def train(  # noqa: PLR0913, PLR0917
     epochs: int = scm_args.epochs,
     start_epoch: int = scm_args.start_epoch,
     resume: str | None = scm_args.resume_option(
-        "Restores models, optimizers, grad scalers, and continues from the saved epoch.", "data-order, sampler or RNG"
+        "Load a checkpoint directory in its saved format and continue at the next epoch.", "data-order, sampler or RNG"
     ),
+    dcp: Annotated[
+        bool | None,
+        Option(
+            "--dcp/--no-dcp",
+            help="Save sharded checkpoints. Defaults on for FSDP2 and tensor parallelism, off otherwise.",
+        ),
+    ] = None,
     training_dataset_pattern: Any = scm_args.training_dataset_option(),
     validation_dataset_pattern: Any | None = scm_args.validation_dataset_pattern,
     validation_frequency: int = scm_args.validation_frequency,
@@ -457,95 +475,103 @@ def train(  # noqa: PLR0913, PLR0917
     device, global_rank, local_rank, world_size, distributed = scm_torch.initial_distributed_env(
         device=device, dist_backend=dist_backend, dist_url=dist_url, return_dict=False
     )
-    _cap_gpu_memory(device, gpu_memory_fraction)
-    torch.backends.cudnn.benchmark = True
-    torch.set_float32_matmul_precision(matmul_precision)
-    strategy = _resolve_strategy(strategy_pattern, device, local_rank, distributed)
-    os.environ["DATA_RANK"] = str(strategy.data_rank)
-    os.environ["DATA_WORLD_SIZE"] = str(strategy.data_world_size)
-    torch.manual_seed(seed + strategy.data_rank)
-    np.random.seed(seed + strategy.data_rank)
-    random.seed(seed + strategy.data_rank)
-    is_main = global_rank == 0
-    input_shapes = reduce_dict(shapes)
-    training_dataset = instantiate_object(training_dataset_pattern)
-    validation_dataset = instantiate_object(validation_dataset_pattern) if validation_dataset_pattern else None
-    provider = scm.SimpleDataProvider(training_dataset=training_dataset, validation_dataset=validation_dataset)
-    if is_main:
-        print("Count the dataset sizes...")
-        print(f"Training dataset size: {provider.steps_per_epoch} steps.")
-        print(f"Validation dataset size: {provider.validation_steps} steps.")
-    models, learner, learner_outputs, tracker = _assemble_learner(
-        model_patterns=model_patterns,
-        input_shapes=input_shapes,
-        initializers=instantiator.instantiate(reduce_dict(initializer_patterns)),
-        resume=resume,
-        strategy=strategy,
-        compile_kw=instantiator.instantiate(compile_pattern),
-        learner_pattern=learner_pattern,
-        learner_outputs=learner_outputs,
-        device=device,
-        distributed=distributed,
-        is_main=is_main,
-    )
-    if is_main:
-        logger_type = scm_loggers.MLflowLogger if logger_name == "mlflow" else scm_loggers.WandbLogger
-        logger: scm_loggers.Logger = logger_type(experiment=experiment)
-    else:
-        logger = scm_loggers.NullLogger()
-    if resume is not None:
-        start_epoch = scm_torch.restore_training_state(
-            resume=resume,
-            strategy=strategy,
-            models=dict(learner.models),
-            learner=learner,
-            start_epoch=start_epoch,
-            is_main=is_main,
-            logger=logger,
-        )
-    trainer_type = scm_torch.TorchTrainer if trainer_pattern is None else instantiate_object(trainer_pattern)
-    trainer = trainer_type(device=device, learner=learner, tracker=tracker, data=provider, callbacks=[])
-    _build_callbacks(
-        trainer=trainer,
-        provider=provider,
-        strategy=strategy,
-        learner_outputs=learner_outputs,
-        higher_criteria=higher_criteria,
-        lower_criteria=lower_criteria,
-        save_criteria=save_criteria,
-        logger=logger,
-        ci=ci,
-        is_main=is_main,
-    )
-    arguments = {
-        **reduce_dict(log_arguments),
-        "models": model_patterns,
-        "parameters": {n: sum(p.numel() for p in m.parameters() if p.requires_grad) for n, m in models.items()},
-        "initializers": initializer_patterns,
-        "shapes": input_shapes,
-        "device": device,
-        "gpu_memory_fraction": gpu_memory_fraction,
-        "distributed": distributed,
-        "world_size": world_size,
-        "learner": learner_pattern,
-        "learner_outputs": learner_outputs,
-        "compile": compile_pattern,
-        "trainer": trainer_pattern,
-        "epochs": epochs,
-        "start_epoch": start_epoch,
-        "training_dataset": training_dataset_pattern,
-        "validation_dataset": validation_dataset_pattern,
-        "validation_frequency": validation_frequency,
-        "lower_criteria": lower_criteria,
-        "higher_criteria": higher_criteria,
-        "save_criteria": save_criteria,
-        "seed": seed,
-        "matmul_precision": matmul_precision,
-        "experiment": experiment,
-        "logger": logger_name,
-        "ci": ci,
-    }
     try:
+        _cap_gpu_memory(device, gpu_memory_fraction)
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision(matmul_precision)
+        strategy = _resolve_strategy(
+            strategy_pattern,
+            device,
+            local_rank,
+            distributed,
+            seed=seed,
+            resume=resume is not None,
+            compile_kw=instantiator.instantiate(compile_pattern),
+            initializers=instantiator.instantiate(reduce_dict(initializer_patterns)),
+        )
+        os.environ["DATA_RANK"] = str(strategy.data_rank)
+        os.environ["DATA_WORLD_SIZE"] = str(strategy.data_world_size)
+        torch.manual_seed(seed + strategy.data_rank)
+        np.random.seed(seed + strategy.data_rank)
+        random.seed(seed + strategy.data_rank)
+        is_main = global_rank == 0
+        input_shapes = reduce_dict(shapes)
+        training_dataset = instantiate_object(training_dataset_pattern)
+        validation_dataset = instantiate_object(validation_dataset_pattern) if validation_dataset_pattern else None
+        provider = scm.SimpleDataProvider(training_dataset=training_dataset, validation_dataset=validation_dataset)
+        if is_main:
+            print("Count the dataset sizes...")
+            print(f"Training dataset size: {provider.steps_per_epoch} steps.")
+            print(f"Validation dataset size: {provider.validation_steps} steps.")
+        models, learner, learner_outputs, tracker = _assemble_learner(
+            model_patterns=model_patterns,
+            input_shapes=input_shapes,
+            strategy=strategy,
+            learner_pattern=learner_pattern,
+            learner_outputs=learner_outputs,
+            device=device,
+            distributed=distributed,
+        )
+        if is_main:
+            logger: scm_loggers.Logger = (
+                scm_loggers.MLflowLogger if logger_name == "mlflow" else scm_loggers.WandbLogger
+            )(experiment=experiment)
+        else:
+            logger = scm_loggers.NullLogger()
+        bests = scm_torch.TorchBestCriterion.from_criteria(higher_criteria, lower_criteria, save_criteria, logger)
+        if resume is not None:
+            start_epoch = scm_torch.restore_training_state(
+                resume=resume,
+                bests=bests,
+                strategy=strategy,
+                models=dict(learner.models),
+                learner=learner,
+                start_epoch=start_epoch,
+                is_main=is_main,
+                logger=logger,
+            )
+        trainer_type = scm_torch.TorchTrainer if trainer_pattern is None else instantiate_object(trainer_pattern)
+        trainer = trainer_type(device=device, learner=learner, tracker=tracker, data=provider, callbacks=[])
+        _build_callbacks(
+            trainer=trainer,
+            provider=provider,
+            strategy=strategy,
+            learner_outputs=learner_outputs,
+            bests=bests,
+            dcp=dcp,
+            logger=logger,
+            ci=ci,
+            is_main=is_main,
+        )
+        arguments = {
+            **reduce_dict(log_arguments),
+            "models": model_patterns,
+            "parameters": {n: sum(p.numel() for p in m.parameters() if p.requires_grad) for n, m in models.items()},
+            "initializers": initializer_patterns,
+            "shapes": input_shapes,
+            "device": device,
+            "gpu_memory_fraction": gpu_memory_fraction,
+            "distributed": distributed,
+            "world_size": world_size,
+            "dcp": dcp,
+            "learner": learner_pattern,
+            "learner_outputs": learner_outputs,
+            "compile": compile_pattern,
+            "trainer": trainer_pattern,
+            "epochs": epochs,
+            "start_epoch": start_epoch,
+            "training_dataset": training_dataset_pattern,
+            "validation_dataset": validation_dataset_pattern,
+            "validation_frequency": validation_frequency,
+            "lower_criteria": lower_criteria,
+            "higher_criteria": higher_criteria,
+            "save_criteria": save_criteria,
+            "seed": seed,
+            "matmul_precision": matmul_precision,
+            "experiment": experiment,
+            "logger": logger_name,
+            "ci": ci,
+        }
         with logger:
             logger.log_params(
                 {

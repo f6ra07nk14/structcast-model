@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from typing_extensions import Protocol
 
 if TYPE_CHECKING:
+    import jax
     import numpy as np
     import orbax.checkpoint as ocp
 
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 else:
     from structcast.utils.lazy_import import LazyModuleImporter
 
+    jax = LazyModuleImporter("jax")
     np = LazyModuleImporter("numpy")
     ocp = LazyModuleImporter("orbax.checkpoint")
     torch = LazyModuleImporter("torch")
@@ -67,11 +69,9 @@ class TorchStateBackend:
 
 
 class FlaxStateBackend:
-    """Training states as one gzipped tar holding an orbax checkpoint.
+    """Single-file serialization for explicit logger state-dictionary calls.
 
-    Orbax writes a directory, and every transport around the loggers -- the wandb run directory, the
-    `wandb://.../<file>` and `runs:/...` references, `log_artifact` -- carries a file, so the
-    directory is packed into one archive on the way out and unpacked on the way in.
+    The Flax training callback writes Orbax directories directly with `save_checkpoint`.
     """
 
     suffix = ".tar.gz"
@@ -87,20 +87,14 @@ class FlaxStateBackend:
         path = directory / f"{name}{self.suffix}"
         with TemporaryDirectory(ignore_cleanup_errors=True) as workspace:
             checkpoint = Path(workspace) / name
-            with ocp.Checkpointer(ocp.CompositeCheckpointHandler()) as checkpointer:
-                items = {item: _save_item(item, value) for item, value in states.items()}
-                checkpointer.save(checkpoint, args=ocp.args.Composite(**items))
+            save_orbax(checkpoint, states)
             with tarfile.open(path, "w:gz") as archive:
                 for member in sorted(checkpoint.rglob("*")):
                     archive.add(member, arcname=str(member.relative_to(checkpoint)), recursive=False)
         return path
 
     def load(self, path: Path) -> dict[str, Any]:
-        """Unpack an archive this backend wrote and restore it into host numpy arrays.
-
-        The restore names no target and no sharding, so a state saved on four devices comes back on
-        any topology; the strategy places it afterwards.
-        """
+        """Unpack and restore an archive written from host arrays."""
         if not hasattr(tarfile, "data_filter"):
             raise RuntimeError(
                 "Reading a Flax training state needs the tarfile extraction filters added in Python 3.11.4, "
@@ -111,9 +105,36 @@ class FlaxStateBackend:
             checkpoint = Path(workspace) / "checkpoint"
             with tarfile.open(path, "r:gz") as archive:
                 archive.extractall(checkpoint, filter="data")
-            with ocp.Checkpointer(ocp.CompositeCheckpointHandler()) as checkpointer:
-                restored = dict(checkpointer.restore(checkpoint))
-        return {item: _sequence_keys(value) for item, value in restored.items()}
+            return load_orbax(checkpoint)
+
+
+def save_orbax(path: Path, states: Mapping[str, Any]) -> None:
+    """Write JAX arrays directly from their current mesh and metadata as JSON."""
+    with ocp.Checkpointer(ocp.CompositeCheckpointHandler()) as checkpointer:
+        items = {item: _save_item(item, value) for item, value in states.items()}
+        checkpointer.save(path.resolve(), args=ocp.args.Composite(**items))
+
+
+def load_orbax(path: Path, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Use the rebuilt model and optimizer layouts, including on a different mesh."""
+    with ocp.Checkpointer(ocp.CompositeCheckpointHandler()) as checkpointer:
+        if target is None:
+            restored = dict(checkpointer.restore(path.resolve()))
+            return {item: _sequence_keys(value) for item, value in restored.items()}
+        items = {
+            name: ocp.args.StandardRestore(target[name]) if name in target and target[name] else ocp.args.JsonRestore()
+            for name in ("models", "optimizers", "meta", "grad_scalers")
+            if (path / name).is_dir()
+        }
+        return dict(checkpointer.restore(path.resolve(), args=ocp.args.Composite(**items)))
+
+
+def orbax_weights_to_numpy(path: Path) -> dict[str, Any]:
+    """Read weights on a host that may not have the devices of the saved JAX mesh."""
+    with ocp.PyTreeCheckpointer() as checkpointer:
+        metadata = checkpointer.metadata(path.resolve()).item_metadata.tree
+        arrays = jax.tree.map(lambda _: ocp.RestoreArgs(restore_type=np.ndarray), metadata)
+        return dict(checkpointer.restore(path.resolve(), args=ocp.args.PyTreeRestore(restore_args=arrays)))
 
 
 class KerasStateBackend:
@@ -163,6 +184,25 @@ class KerasStateBackend:
                     branch = branch.setdefault(part, {})
                 branch[leaf] = archive[key]
         return restored
+
+
+def save_checkpoint(directory: Path, states: Mapping[str, Any], *, orbax: bool) -> None:
+    """Separate the inference weights from the optimizer and other resume-only data."""
+    weights = {"models": states["models"]}
+    resume = {key: value for key, value in states.items() if key != "models"}
+    for name, payload in (("weights", weights), ("resume", resume)):
+        if orbax:
+            save_orbax(directory / name, payload)
+        else:
+            KerasStateBackend().save(payload, directory, name)
+
+
+def load_checkpoint(directory: Path, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Restore both halves of a checkpoint against the current JAX mesh when applicable."""
+    if (directory / "weights").is_dir():
+        return {**load_orbax(directory / "weights", target), **load_orbax(directory / "resume", target)}
+    backend = KerasStateBackend()
+    return {**backend.load(directory / "weights.npz"), **backend.load(directory / "resume.npz")}
 
 
 def _flatten_arrays(value: object, prefix: str) -> "dict[str, np.ndarray]":
@@ -232,7 +272,17 @@ def _sequence_keys(value: object) -> object:
     return {int(key) if key.isascii() and key.isdecimal() else key: _sequence_keys(item) for key, item in value.items()}
 
 
-__all__ = ["FlaxStateBackend", "KerasStateBackend", "StateBackend", "TorchStateBackend"]
+__all__ = [
+    "FlaxStateBackend",
+    "KerasStateBackend",
+    "StateBackend",
+    "TorchStateBackend",
+    "load_checkpoint",
+    "load_orbax",
+    "orbax_weights_to_numpy",
+    "save_checkpoint",
+    "save_orbax",
+]
 
 
 if not TYPE_CHECKING:

@@ -1,9 +1,9 @@
 """Trainer helpers for Keras models."""
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import ml_dtypes
 import numpy as np
@@ -11,10 +11,13 @@ from numpy.typing import DTypeLike, NDArray
 from pydantic import TypeAdapter, ValidationError
 
 import keras
-from structcast_model.base_trainer import BaseInfo, BaseTrainer, BestCriterion, Learner
+from structcast_model.base_trainer import BaseInfo, BaseTrainer, BestCriterion, DatasetLike, Learner
 from structcast_model.builders.schema import TensorSpec, TensorSpecTree
+from structcast_model.checkpoints import loading, primary, saving
+from structcast_model.keras.adapters import ema_pairs, swap_ema_weights
 from structcast_model.keras.distributed import KerasDistributedStrategy
 from structcast_model.loggers.base import Logger
+from structcast_model.loggers.state_backends import load_checkpoint, save_checkpoint
 from structcast_model.utils.base import resolve_input_shapes, resolve_tensor_initializer
 
 _logger = getLogger(__name__)
@@ -235,6 +238,20 @@ class KerasTrainer(BaseTrainer[Any]):
     checker anyway.
     """
 
+    def evaluate(self, dataset: DatasetLike | Callable[[], DatasetLike]) -> Mapping[str, float]:
+        """Keep the optimizer averages in place for the whole validation stage."""
+        learner = cast(Any, self.learner)
+        optimizers = getattr(learner, "_ema_optimizers", ())
+        if not optimizers or learner._ema_active:
+            return super().evaluate(dataset)
+        swap_ema_weights(optimizers)
+        learner._ema_active = True
+        try:
+            return super().evaluate(dataset)
+        finally:
+            learner._ema_active = False
+            swap_ema_weights(optimizers)
+
 
 def restore_training_state(
     *,
@@ -247,6 +264,7 @@ def restore_training_state(
     optimizer_hashes: Mapping[str, str] | None = None,
     config_hash: str | None = None,
     is_main: bool = True,
+    bests: Sequence[BestCriterion[Any]] = (),
 ) -> int:
     """Load the resumed state into the models and optimizers, and return the epoch to continue at.
 
@@ -272,6 +290,7 @@ def restore_training_state(
         optimizer_hashes (Mapping[str, str] | None): Hashes of the rebuilt optimizer patterns, by segment.
         config_hash (str | None): Digest of what this run trains, compared with the saved one.
         is_main (bool): Whether this process logs the override message.
+        bests: Restore these monitors before the first resumed epoch.
 
     Returns:
         int: The epoch to continue at: the saved one plus one.
@@ -279,18 +298,25 @@ def restore_training_state(
     Raises:
         ValueError: If the state was saved on another Keras backend.
     """
-    saved = logger.fetch_training_state(resume)
-    backend = keras.backend.backend()
-    written = (saved or {}).get("meta", {}).get("backend")
-    if written is not None and written != backend:
-        raise ValueError(
-            f'The training state was saved on the "{written}" Keras backend and this run is on "{backend}". '
-            "Normalization statistics and RNG trajectories are not verified equivalent across the Keras "
-            f"backends, so the run would silently continue from something else: resume it with --backend "
-            f"{written}, or start it from scratch."
-        )
-    state = strategy.load_state_dict(models, learner.optimizers, learner.optimizer_models, saved)
-    meta = state["meta"]
+    with loading(logger, resume, bests, distributed=strategy.world_size > 1) as directory:
+        target = None
+        if (directory / "weights").is_dir() and keras.backend.backend() == "jax":
+            target = strategy.state_dict(models, learner.optimizers, native=True)
+        saved = load_checkpoint(directory, target)
+        backend = keras.backend.backend()
+        written = saved["meta"]["backend"]
+        if written != backend:
+            raise ValueError(
+                f'The training state was saved on the "{written}" Keras backend and this run is on "{backend}". '
+                "Normalization statistics and RNG trajectories are not verified equivalent across the Keras "
+                f"backends, so the run would silently continue from something else: resume it with --backend "
+                f"{written}, or start it from scratch."
+            )
+        meta = saved["meta"]
+        epoch, steps, updates = int(meta["epoch"]), int(meta["step"]), int(meta["update"])
+        _exchange_saved_weights(saved, meta.get("ema_pairs", ()))
+        strategy.load_state_dict(models, learner.optimizers, learner.optimizer_models, saved)
+        learner.restore_counters(steps, updates)
     saved_hashes = meta.get("optimizer_hashes", {})
     for segment, digest in (optimizer_hashes or {}).items():
         if segment in saved_hashes and saved_hashes[segment] != digest:
@@ -305,8 +331,7 @@ def restore_training_state(
             "The state was saved from a different model, learner or shape configuration: the arrays it holds "
             "are restored into whatever the current one built, wherever the two still line up."
         )
-    learner.restore_counters(int(meta["step"]), int(meta["update"]))
-    resumed_epoch = int(meta["epoch"]) + 1
+    resumed_epoch = epoch + 1
     if start_epoch != 1 and is_main:
         _logger.info("Ignoring --start-epoch %s: the resumed state continues at epoch %s.", start_epoch, resumed_epoch)
     return resumed_epoch
@@ -314,57 +339,7 @@ def restore_training_state(
 
 @dataclass(kw_only=True, slots=True)
 class KerasBestCriterion(BestCriterion[Any]):
-    """A callback tracking the best value of a criterion during training or validation for Keras models.
-
-    The twin of `structcast_model.torch.trainer.TorchBestCriterion`, duplicated rather than shared
-    because importing either module imports its framework.
-    """
-
-    @classmethod
-    def from_criteria(
-        cls,
-        higher_criteria: Sequence[str],
-        lower_criteria: Sequence[str],
-        save_criteria: Collection[str],
-        logger: Logger,
-        strategy: KerasDistributedStrategy,
-    ) -> list[Self]:
-        """Build one monitor per criterion, each logging its best value through *logger*.
-
-        Criteria named in *save_criteria* also save the model states that reached the best value,
-        produced through *strategy*.
-        """
-        monitors: list[Self] = []
-        for target in higher_criteria:
-            best = cls(target=target, mode="max")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        for target in lower_criteria:
-            best = cls(target=target, mode="min")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        return monitors
-
-
-@dataclass(kw_only=True, slots=True)
-class _BestLogger:
-    """Log the best value of a criterion, and save the models that reached it when asked to."""
-
-    logger: Logger
-    """The logger the best values and model states are written through."""
-
-    save: bool
-    """Whether to also save the model states that reached the best value."""
-
-    strategy: KerasDistributedStrategy
-    """The strategy producing the model states to save."""
-
-    def on_best(self, info: BaseInfo[Any], best: BestCriterion[Any]) -> None:
-        """Log the best value, and save the states of the info's models when this epoch reached it."""
-        name = f"best_{best.target}"
-        self.logger.log_metric(name, best.value, step=info.epoch)
-        if self.save and info.step == best.step:
-            self.logger.log_state_dict(self.strategy.state_dict(dict(info.models))["models"], name)
+    """Track the best training or validation criterion for Keras models."""
 
 
 @dataclass(kw_only=True, slots=True)
@@ -383,13 +358,21 @@ class KerasTrainingStateSaver:
     strategy: KerasDistributedStrategy
     """The strategy producing the model and optimizer states to save."""
 
+    bests: Sequence[BestCriterion[Any]] = ()
+    """Monitors already updated at this epoch boundary."""
+
     extra_meta: Mapping[str, Any] = field(default_factory=dict)
     """Run facts the loop does not know, recorded next to the counters, e.g. the run seed."""
 
     def on_epoch_end(self, info: BaseInfo[Any]) -> None:
         """Save the full training state of the finished epoch, so a run can be resumed from it."""
         learner = cast("KerasTrainer", info).learner
-        states = self.strategy.state_dict(dict(info.models), learner.optimizers, learner.optimizer_models)
+        models = dict(info.models)
+        states = self.strategy.state_dict(
+            models, learner.optimizers, learner.optimizer_models, native=self.strategy.sharded
+        )
+        paths = _ema_paths(models, learner.optimizers, getattr(learner, "_ema_optimizers", ()))
+        _exchange_saved_weights(states, paths)
         states["grad_scalers"] = {}
         states["meta"] = {
             "epoch": info.epoch,
@@ -398,7 +381,41 @@ class KerasTrainingStateSaver:
             "backend": keras.backend.backend(),
             **dict(self.extra_meta),
         }
-        self.logger.log_state_dict(states, "training_state")
+        if paths:
+            states["meta"]["ema_pairs"] = paths
+        distributed = self.strategy.world_size > 1
+        with saving(self.logger, self.bests, distributed=distributed) as directory:
+            primary(distributed, lambda: save_checkpoint(directory, states, orbax=self.strategy.sharded))
+
+
+def _ema_paths(
+    models: Mapping[str, Any], optimizers: Mapping[str, Any], averaging: Sequence[Any]
+) -> list[tuple[list[str], list[str]]]:
+    """Identify each active average and the model variable it supplies during inference."""
+    if not averaging:
+        return []
+    paths = {
+        id(variable): [name, *variable.path.split("/")]
+        for group in (models, optimizers)
+        for name, owner in group.items()
+        for variable in owner.variables
+    }
+    return [(paths[id(weight)], paths[id(average)]) for weight, average in ema_pairs(averaging)]
+
+
+def _exchange_saved_weights(states: Mapping[str, Any], pairs: Sequence[tuple[list[str], list[str]]]) -> None:
+    """Store inference values in weights and raw values in the corresponding optimizer slots.
+
+    Exchanging references again on resume restores both trees without mutating live variables.
+    """
+    for weight, average in pairs:
+        model = states["models"]
+        optimizer = states["optimizers"]
+        for part in weight[:-1]:
+            model = model[part]
+        for part in average[:-1]:
+            optimizer = optimizer[part]
+        model[weight[-1]], optimizer[average[-1]] = optimizer[average[-1]], model[weight[-1]]
 
 
 __all__ = [

@@ -24,7 +24,7 @@ Model code generation, training workflow generation and the full training CLI ar
       - [Distributed Training with `torchrun`](#distributed-training-with-torchrun)
         - [How It Works](#how-it-works)
         - [Single-Node Multi-GPU](#single-node-multi-gpu)
-        - [Multi-Node Training](#multi-node-training)
+
         - [Dataset Configuration](#dataset-configuration)
         - [Distributed Training Notes](#distributed-training-notes)
     - [7. Train a Flax Model](#7-train-a-flax-model)
@@ -317,7 +317,7 @@ The generated class manages:
 - optimizer construction via StructCast patterns, including file-addressed optimizer + scheduler compositions such as [`examples/torch/optimizers.py`](examples/torch/optimizers.py)
 - optional gradient scaler creation (`MIXED_PRECISION`)
 - optional gradient clipping (`CLIP`)
-- optional gradient accumulation (`ACCUMULATE_GRADIENTS`, a torch-only key — see [`docs/adr/0017`](docs/adr/0017-accumulation-gating-follows-each-backends-native-mechanism.md))
+- optional gradient accumulation (`ACCUMULATE_GRADIENTS`, a torch-only key)
 - optimizer stepping, zeroing, and automatic train/eval mode switching
 - learning-rate and parameter-group inspection helpers
 
@@ -337,7 +337,7 @@ scm torch create learner cfg/torch/learners/CycleGAN.yaml -o learner.py
 > scm flax create learner cfg/flax/learners/ConvNeXtV2.yaml -p 'DEFAULT: {steps_per_epoch: 1334}' -o learner.py
 > ```
 >
-> It takes the same `-p/--parameter`, `-n/--classname`, and `-o/--output` options. The template schema is the shared one minus the torch-only keys, plus `EMA` and a `MIXED_PRECISION` of its own: `CLIP` is not declared, because in Flax clipping is a stage of the [optax](https://optax.readthedocs.io/) chain written inside `OPTIMIZER`, while `MIXED_PRECISION` turns on a [`flax.training.dynamic_scale.DynamicScale`](https://flax-linen.readthedocs.io/en/latest/api_reference/flax.training.html) over each segment's loss. The element type stays a model-construction property — `dtype`/`param_dtype` on the layers — so no `MIXED_PRECISION_TYPE` sits beside it. `ACCUMULATE_GRADIENTS` is rejected too: gradient accumulation is an `optax.MultiSteps` wrapper in that same chain, whose window the generated `__init__` reads back from the built optimizers to validate; the learner then counts real applies by reading `MultiStepsState.gradient_step` after each step ([`docs/adr/0017`](docs/adr/0017-accumulation-gating-follows-each-backends-native-mechanism.md), [`docs/adr/0018`](docs/adr/0018-the-learner-owns-the-training-counters.md)). The `OPTIMIZER` pattern builds an [`nnx.Optimizer`](https://flax.readthedocs.io/en/stable/api_reference/flax.nnx/training/optimizer.html) over the entry's trainable layers, and the builder wraps the factory carrying `learning_rate` in [`optax.inject_hyperparams`](https://optax.readthedocs.io/en/latest/api/utilities.html#optax.inject_hyperparams) so the rate stays readable at run time. The generated class implements the `Learner` protocol — its `flow_functions` being the module-level step functions a trainer compiles under `--compile` — and adds `outputs`, plus `grad_scalers` when `MIXED_PRECISION` is on, but no `weight_decays` or `param_group_names`.
+> It takes the same `-p/--parameter`, `-n/--classname`, and `-o/--output` options. The template schema is the shared one minus the torch-only keys, plus `EMA` and a `MIXED_PRECISION` of its own: `CLIP` is not declared, because in Flax clipping is a stage of the [optax](https://optax.readthedocs.io/) chain written inside `OPTIMIZER`, while `MIXED_PRECISION` turns on a [`flax.training.dynamic_scale.DynamicScale`](https://flax-linen.readthedocs.io/en/latest/api_reference/flax.training.html) over each segment's loss. The element type stays a model-construction property — `dtype`/`param_dtype` on the layers — so no `MIXED_PRECISION_TYPE` sits beside it. `ACCUMULATE_GRADIENTS` is rejected too: gradient accumulation is an `optax.MultiSteps` wrapper in that same chain, whose window the generated `__init__` reads back from the built optimizers to validate; the learner then counts real applies by reading `MultiStepsState.gradient_step` after each step. The `OPTIMIZER` pattern builds an [`nnx.Optimizer`](https://flax.readthedocs.io/en/stable/api_reference/flax.nnx/training/optimizer.html) over the entry's trainable layers, and the builder wraps the factory carrying `learning_rate` in [`optax.inject_hyperparams`](https://optax.readthedocs.io/en/latest/api/utilities.html#optax.inject_hyperparams) so the rate stays readable at run time. The generated class implements the `Learner` protocol — its `flow_functions` being the module-level step functions a trainer compiles under `--compile` — and adds `outputs`, plus `grad_scalers` when `MIXED_PRECISION` is on, but no `weight_decays` or `param_group_names`.
 
 > **Keras** — `scm keras create learner` generates a backend-neutral learner class from the same schema:
 >
@@ -345,7 +345,7 @@ scm torch create learner cfg/torch/learners/CycleGAN.yaml -o learner.py
 > scm keras create learner learner.yaml -o learner.py
 > ```
 >
-> It takes the same `-p/--parameter`, `-n/--classname`, and `-o/--output` options, and no `--backend`: nothing it runs imports Keras, so the generated file is the same on all three backends and the backend is chosen when it is trained. `CLIP` and `ACCUMULATE_GRADIENTS` are rejected — clipping and gradient accumulation are both keyword arguments of the Keras optimizer written inside `OPTIMIZER`; accumulation is `gradient_accumulation_steps`, whose applies the generated learner detects by reading the optimizer's own step counter after each step, so the update count tracks real applies ([`docs/adr/0017`](docs/adr/0017-accumulation-gating-follows-each-backends-native-mechanism.md), [`docs/adr/0018`](docs/adr/0018-the-learner-owns-the-training-counters.md)) — while `MIXED_PRECISION` turns on a global [`keras.mixed_precision`](https://keras.io/api/mixed_precision/) policy of `MIXED_PRECISION_TYPE` (`float16` loss-scales the optimizer, `bfloat16` does not). The [Keras configuration example](#keras) below shows the shape of a template.
+> It takes the same `-p/--parameter`, `-n/--classname`, and `-o/--output` options, and no `--backend`: nothing it runs imports Keras, so the generated file is the same on all three backends and the backend is chosen when it is trained. `CLIP` and `ACCUMULATE_GRADIENTS` are rejected — clipping and gradient accumulation are both keyword arguments of the Keras optimizer written inside `OPTIMIZER`; accumulation is `gradient_accumulation_steps`, whose applies the generated learner detects by reading the optimizer's own step counter after each step, so the update count tracks real applies — while `MIXED_PRECISION` turns on a global [`keras.mixed_precision`](https://keras.io/api/mixed_precision/) policy of `MIXED_PRECISION_TYPE` (`float16` loss-scales the optimizer, `bfloat16` does not). The [Keras configuration example](#keras) below shows the shape of a template.
 
 ### 4. Inspect FLOPs and Parameters
 
@@ -451,12 +451,12 @@ Key arguments:
 - `-A/--log-artifacts`: files to store as run artifacts
 - `--trainer`: StructCast pattern for a `TorchTrainer` replacement, when the default loop is not enough
 - `--strategy`: StructCast pattern for the `DistributedStrategy`; it is called with the resolved `device` and `local_rank`. Defaults to `DistributedDataParallelStrategy` when a distributed environment is detected, and `SingleDeviceStrategy` otherwise
-- `--resume`: training state to restore before the loop starts; the reference is resolved by the active `--logger`, so a local path always works, a `runs:/<run_id>/<artifact>` MLflow URI requires `--logger mlflow`, and a `wandb://<entity>/<project>/<run_id>/<file>` reference requires `--logger wandb` — resuming across services is not supported. Models, optimizers, and gradient scalers are restored and training continues from the saved epoch (`--start-epoch` is overridden, with a warning)
+- `--resume` accepts a local checkpoint directory, an MLflow `runs:/<run_id>/<checkpoint>` URI or a W&B `wandb://<entity>/<project>/<run_id>/<checkpoint>:v0` reference. Use the matching logger for remote storage.
 
 What the train command does internally:
 
 1. Instantiates the datasets and composes them into a `SimpleDataProvider`, which reports `steps_per_epoch` and `validation_steps`. The trainer scans the provider datasets for event protocols, so a dataset implementing one receives the lifecycle events it defines.
-2. Builds the models from their patterns on the training device, initializes them with optional dummy-input forward passes, applies the initializers on rank 0 and broadcasts the result (`sync_initial_weights`), then compiles each model where the strategy places the units when `--compile` asks for it, leaves it eager otherwise, and hands it to the strategy, which wraps it. The learner is built from the already-wrapped models.
+2. Resolves model shapes and passes the strategy to the generated learner. The learner prepares live and averaged models before creating optimizers.
 3. Builds a `TorchTracker` from the learner's output names, still inside the device scope so its buffers live on the training device.
 4. Compiles the learner's generated `_flow_*` functions — the pure-compute part of each step — when `--compile` asks for it, on a single device only, and leaves them eager otherwise. `train()`/`eval()`, backward, optimizer steps, and `zero_grad()` stay eager either way.
 5. Creates the `TorchTrainer` with the learner, the tracker, and the data provider.
@@ -465,7 +465,7 @@ What the train command does internally:
 
 #### Distributed Training with `torchrun`
 
-`scm torch train` supports multi-GPU and multi-node [distributed data parallel (DDP)](https://docs.pytorch.org/tutorials/beginner/dist_overview.html) training out of the box via [`torchrun`](https://docs.pytorch.org/docs/stable/elastic/run.html). No changes to your generated code, YAML templates, or dataset configurations are required — the same `scm torch train` command works for both single-GPU and distributed training.
+Run distributed training on a single host with a temporary directory accessible to every local process.
 
 > **⚠️ SyncBatchNorm**
 >
@@ -485,10 +485,10 @@ When launched through `torchrun`, the environment variables `RANK`, `LOCAL_RANK`
 
 1. **Process group initialization** — The NCCL backend is initialized via [`torch.distributed.init_process_group`](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.init_process_group).
 2. **Per-rank device assignment** — Each process is assigned to `cuda:<LOCAL_RANK>`.
-3. **Strategy model wrapping** — Every model is wrapped by the selected `DistributedStrategy` before the learner is built. The default in a distributed environment is [`DistributedDataParallel`](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html); `SingleDeviceStrategy`, `FullyShardedDataParallelStrategy` ([FSDP2](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html), requires `torch>=2.6`), `TensorParallelStrategy` and the FSDP2+TP combination ([`cfg/torch/strategies/tp.yaml`](cfg/torch/strategies/tp.yaml), [`fsdp_tp.yaml`](cfg/torch/strategies/fsdp_tp.yaml), requires `torch>=2.4`; docs/adr/0022) are selectable through `--strategy`.
+3. **Model preparation** — The generated learner accepts the strategy as keyword-only `__strategy__`. The default multi-process strategy is DDP. Select FSDP2, TP or their combination through `--strategy`.
 4. **Distributed data loading** — The example [`TimmDataLoaderWrapper`](examples/torch/data.py) automatically creates a [`DistributedSampler`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.distributed.DistributedSampler) when a distributed environment is detected. Per-epoch reshuffling additionally needs the sampler's `set_epoch()`, which the wrapper issues from its own `on_epoch_begin`; the trainer scans the provider datasets for event protocols on every rank, so the hook runs everywhere it must.
 5. **Metric synchronization** — `TorchTracker` uses [`all_reduce`](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.all_reduce) to average loss and metric values across all ranks.
-6. **Rank-0 logging** — Experiment logging and progress bars run only on rank 0. Checkpoint states are produced on **every** rank, because the strategy's state dict is a collective, and written only by rank 0.
+6. **Logging** — All ranks participate in distributed saves. Rank zero publishes the completed checkpoint and downloads it once for resume.
 7. **Gradient sync gating** — Generated learners precede every model call with a `sync_gate(model, armed)` statement. Gradients synchronize only on the last call of a model owned by the running optimizer segment, on steps that update; every other call runs without synchronization, which covers gradient accumulation.
 8. **Cleanup** — `torch.distributed.destroy_process_group()` is called when training finishes. A rank that raises instead prints its traceback first and then aborts the process group (`torch>=2.6`; earlier releases still destroy it), so it exits without waiting on peers that are blocked in a collective, and `torchrun` stops the rest of the job.
 
@@ -528,44 +528,6 @@ torchrun --nproc_per_node=4 \
 
 > **Note:** `torchrun` launches the training script as a Python module (`-m structcast_model.commands.main`) rather than through the `scm` entry point. This is because `torchrun` requires a module or script path, not a console script wrapper.
 
-##### Multi-Node Training
-
-For training across multiple machines, provide the node topology to `torchrun` on each node:
-
-```bash
-# On node 0 (master)
-torchrun \
-    --nproc_per_node=4 \
-    --nnodes=2 \
-    --node_rank=0 \
-    --master_addr=192.168.1.100 \
-    --master_port=29500 \
-    -m structcast_model.commands.main \
-    torch train ...
-
-# On node 1
-torchrun \
-    --nproc_per_node=4 \
-    --nnodes=2 \
-    --node_rank=1 \
-    --master_addr=192.168.1.100 \
-    --master_port=29500 \
-    -m structcast_model.commands.main \
-    torch train ...
-```
-
-This creates 8 total processes (4 GPUs × 2 nodes) training with DDP.
-
-`torchrun` parameters:
-
-| Parameter          | Description                                                      |
-| ------------------ | ---------------------------------------------------------------- |
-| `--nproc_per_node` | Number of processes per node. Use `gpu` for all available GPUs.  |
-| `--nnodes`         | Total number of nodes. Defaults to `1` for single-node training. |
-| `--node_rank`      | Rank of the current node (0-indexed).                            |
-| `--master_addr`    | IP address of the master node.                                   |
-| `--master_port`    | Port for inter-node communication.                               |
-
 `scm torch train` distributed-related options:
 
 | Option           | Description                                                                              |
@@ -593,8 +555,24 @@ scm format cfg/torch/others/default_timm.yaml \
 - **Learning rate scaling** — When scaling to multiple GPUs, consider adjusting the learning rate. A common practice is [linear scaling](https://arxiv.org/abs/1706.02677): multiply the base learning rate by the number of GPUs. This must be configured in the learner template or optimizer settings — `scm torch train` does not scale the learning rate automatically.
 - **SyncBatchNorm** — under DDP and FSDP2, `scm torch train` converts `BatchNorm` layers to [`SyncBatchNorm`](https://docs.pytorch.org/docs/stable/generated/torch.nn.SyncBatchNorm.html) automatically before the models are wrapped, on non-CPU devices. Turn it off with `_bind_: {sync_batchnorm: false}` on the strategy pattern; see the [SyncBatchNorm note](#distributed-training-with-torchrun) for the limitations, including the `torch.compile` graph break and the compilation a replaced layer loses when it is the model root or a `shard_modules` match.
 - **`torch.compile` and the strategy** — with `--compile`, the strategy decides where its compile units sit: the model root in place by default, the matched `shard_modules` blocks under per-block FSDP2 — always **before** wrapping, so the strategy wrapper stays outermost. The learner's generated `_flow_*` functions compile on a single device only (distributed wrappers graph-break inside them); the eager step methods are never compiled.
-- **Checkpoint saving** — State dicts are produced through [`torch.distributed.checkpoint.state_dict`](https://docs.pytorch.org/docs/stable/distributed.checkpoint.html), so the keys are wrapper-free for raw, compiled, DDP, and FSDP2 models alike. Producing them is a collective that runs on every rank; only rank 0 writes them to the experiment tracking service. `--resume` loads the same training state on all ranks.
-- **EMA is refused under sharding** — a learner declaring `EMA` does not build under FSDP2 or tensor parallelism, for two different reasons. The models reach the learner already wrapped, and a [`torch.optim.swa_utils.AveragedModel`](https://docs.pytorch.org/docs/stable/optim.html#stochastic-weight-averaging) has to copy the module and then blend it: FSDP2 forbids the copy outright, and a tensor-parallel plan shards only the modules it matched, so the blend's `torch._foreach_lerp_` refuses the mixed `DTensor`/plain parameter list at the second Update. The generated `__init__` raises a `ValueError` naming the model rather than degrading silently, or dying mid-run ([`docs/adr/0021`](docs/adr/0021-ema-as-learner-declared-shadow-models.md)). Drop the `EMA` entry — on the showcase templates that is `-p "SHARED: {ema: false}"` — or train that model under DDP or a single device, which keep whole parameters.
+- **Checkpoint format** — FSDP2, TP and FSDP2+TP default to distributed checkpoint directories. Single device and DDP default to full CPU files. Choose `--dcp` or `--no-dcp` to override the writer. Restore detects the format. DCP requires the learner to declare `optimizer_models` for each optimizer. Use a native Torch optimizer or a scheduler wrapper exposing its native optimizer and scheduler.
+- **Sharded initialization** — The CLI builds on `meta`, resolves lazy shapes, copies the EMA module, shards both models and allocates local storage with `to_empty`. On fresh runs the strategy resets modules before applying custom initializers. Return `True` from an initializer when it fully initializes direct state that lacks a reset. Unsupported distributed random initialization raises an error. Use deterministic initialization on CPU meshes.
+- **EMA** — `AveragedModel` keeps the configured averaging function. Each rank updates its local shards. EMA groups reshard after every forward. Accumulation and AMP retain the learner's update schedule.
+
+#### Save, resume and export on one host
+
+All frameworks write one set of inference weights per saved epoch and separate resume state. The last file, `manifest.json`, records completion and each best metric's name, direction, value, step and saved checkpoint reference. Multiple improvements can point to the same directory. After resume, follow the record's reference to find a best from another run. Download that checkpoint with the tracking service before exporting. Successful transfers release local staging. Remote artifacts remain until you remove them. Check references in every run before deleting a checkpoint.
+
+Pass the downloaded directory and an output path to the corresponding export command.
+
+```bash
+scm torch export checkpoint model.pt
+scm flax export checkpoint model
+scm keras export checkpoint model.npz
+```
+
+Torch exports a mapping keyed by model name. Load `ema_model` into the ordinary inference module without an EMA wrapper. Allow enough host memory for the assembled weights.
+
 
 ### 7. Train a Flax Model
 
@@ -639,7 +617,7 @@ Where it differs from `scm torch train`:
 - `--gpu-memory-fraction`: the same cap as `scm torch train`'s, but applied by XLA rather than by an API call — the value is exported as `XLA_PYTHON_CLIENT_MEM_FRACTION`, with preallocation turned off beside it, before anything starts JAX; the variable is also read when the flag is omitted
 - `--matmul-precision`: sets `jax_default_matmul_precision` and defaults to `high`
 - there is no `--dist-backend`, `--dist-url`, or `-I/--initializer`, and no gradient-scaler options: `FlaxDistributedStrategy` refuses to build a scaler
-- training states are saved as `training_state.tar.gz` — an [orbax](https://orbax.readthedocs.io/) checkpoint packed into one archive — instead of the torch `.pt` file, and `--resume` reads that format back
+- Flax writes native Orbax directories and restores arrays into the target mesh.
 
 What the command does internally:
 
@@ -647,8 +625,8 @@ What the command does internally:
 2. Builds the run's `nnx.Rngs` from `--seed`, calls each model factory with it, then hands the models to `strategy.wrap(...)`, which places every parameter on the sharding its rule asks for. The learner is built from the placed models, so its optimizers inherit those shardings and its inference views share their arrays.
 3. Compiles the learner's `flow_functions` when `--compile` asks for it, and leaves them eager otherwise: `_training_step` takes the contract arguments (the models and the optimizers donated — gradient accumulation lives inside the optimizer state, so it travels with them and needs no static gate), every other flow takes only the extra arguments given.
 4. Instantiates the datasets, wraps each one so every batch is placed across the mesh on the way out, and composes them into a `SimpleDataProvider`.
-5. Builds the logger with a `FlaxStateBackend`, and restores `--resume` through it before the loop starts, continuing at the saved epoch plus one.
-6. Creates the `FlaxTrainer` with a `FlaxTracker` over the criterion names, then appends a `ProgressBar` (a `Printer` under `--ci`), the logger, a `FlaxTrainingStateSaver`, and one `FlaxBestCriterion` per monitored criterion — and prints the resulting routing.
+5. Downloads the requested checkpoint once and restores training state before the next epoch.
+6. Installs the display, logger and best monitors before the training state saver.
 7. Runs `fit()` inside the logger's run context, recording the metrics, the arguments, the per-epoch training state, and the best checkpoints.
 
 ### 8. Train a Keras Model
@@ -691,7 +669,7 @@ Where it differs from `scm torch train`:
 - `--strategy`: the preset name `single`, `dp`, `fsdp`, or `tp`, or an object pattern — the templates under [`cfg/keras/strategies/`](cfg/keras/strategies/) bind the remaining knobs. `dp` runs on each backend's own data parallelism (`keras.distribution` on JAX, `tf.distribute.MirroredStrategy` on TensorFlow, `DistributedDataParallel` under `torchrun` on torch), while `fsdp` is refused anywhere but JAX instead of silently replicating
 - `--gpu-memory-fraction`: what the cap means follows `--backend` — JAX takes the fraction through `XLA_PYTHON_CLIENT_MEM_FRACTION`, torch through `torch.cuda.set_per_process_memory_fraction` on every visible device, and TensorFlow has no fraction knob at all, so it is only switched to growth on demand
 - `-d/--device`: named as `keras.distribution.list_devices()` spells it (`cpu:0`, `gpu:0`, …), it places nothing — which devices a backend computes on is the backend's own choice (restrict it with `CUDA_VISIBLE_DEVICES`) — so the name is validated and recorded with the run
-- training states are saved as `training_state.npz`, tagged with the backend that wrote them: `--resume` continues at the saved epoch plus one and refuses a state written on another backend, since normalization statistics and RNG trajectories are not verified equivalent across backends
+- Keras JAX FSDP and TP use Orbax. Replicated strategies use NPZ. Resume on the same Keras backend and preserve the replica count for TensorFlow replica-local state. With optimizer EMA, inference weights reflect validation and resume restores the live training variables.
 
 > **TensorFlow backend on GPU** — as with the JAX backend, you may need to set `LD_LIBRARY_PATH` to include the NVIDIA shared libraries from your virtual environment (`.venv/lib/python3.*/site-packages/nvidia/*/lib`). Without it TensorFlow logs `Cannot dlopen some GPU libraries`, falls back to the CPU and the run still reports success — at CPU speed. The tell is the device list: `keras.distribution.list_devices()` names `cpu:0` alone, and `-d gpu:0` aborts with that list instead of training.
 
@@ -875,7 +853,7 @@ _obj_:
 
 **[`cfg/flax/others/`](cfg/flax/others/)** — [`compile_default.yaml`](cfg/flax/others/compile_default.yaml) for `--compile` (only `backend`, `keep_unused` and `inline`: the CLI already fixes the donation contract), and [`default_tfdata.yaml`](cfg/flax/others/default_tfdata.yaml), a `tf.data` pipeline pattern over [`examples/flax/data.py`](examples/flax/data.py) whose `split` follows `training` unless overridden. The dataset name is required — the template refuses to render without one — and loading it needs the `tensorflow-datasets` package, which structcast-model does not depend on.
 
-**[`cfg/flax/strategies/`](cfg/flax/strategies/)** — Object patterns for `--strategy`, binding a `FlaxDistributedStrategy` preset: [`dp.yaml`](cfg/flax/strategies/dp.yaml) replicates the parameters and splits each batch across the devices, [`fsdp.yaml`](cfg/flax/strategies/fsdp.yaml) additionally shards parameters along their leading dimension, leaving the ones below `min_size` bytes replicated, and [`tp.yaml`](cfg/flax/strategies/tp.yaml) / [`fsdp_tp.yaml`](cfg/flax/strategies/fsdp_tp.yaml) add a model axis whose `column`/`row` rules split the matmuls themselves (docs/adr/0022).
+**[`cfg/flax/strategies/`](cfg/flax/strategies/)** — Object patterns for `--strategy`, binding a `FlaxDistributedStrategy` preset: [`dp.yaml`](cfg/flax/strategies/dp.yaml) replicates the parameters and splits each batch across the devices, [`fsdp.yaml`](cfg/flax/strategies/fsdp.yaml) additionally shards parameters along their leading dimension, leaving the ones below `min_size` bytes replicated, and [`tp.yaml`](cfg/flax/strategies/tp.yaml) / [`fsdp_tp.yaml`](cfg/flax/strategies/fsdp_tp.yaml) add a model axis whose `column`/`row` rules split the matmuls themselves.
 
 ### Keras
 
@@ -980,13 +958,13 @@ The repository includes tests for:
 
 ### Upgrading to v6.x
 
-`--compile` now names one thing on every command — it hands what the command runs to the framework's own graph compiler — and it is off unless given ([`docs/adr/0024-compile-is-graph-compilation-on-every-command.md`](docs/adr/0024-compile-is-graph-compilation-on-every-command.md)):
+`--compile` now names one thing on every command — it hands what the command runs to the framework's own graph compiler — and it is off unless given:
 
 - **`--compile` is off everywhere** — `scm flax train` no longer compiles the generated steps by default, and the Keras adapters no longer compile every step they build; pass `--compile true` to keep either one compiled. The flax-only `none` spelling of off goes with it: off is omitting the flag, or `null`, `~`, or `false`, on every command.
 
 ### Upgrading to v2.x
 
-The training loop was redesigned around protocol-routed callbacks. The rationale is recorded in [`docs/adr/0002-protocol-routed-training-loop.md`](docs/adr/0002-protocol-routed-training-loop.md); the vocabulary in [`CONTEXT.md`](CONTEXT.md). There are no compatibility aliases:
+The training loop routes callbacks by protocol.
 
 - **`Backward` is now `Learner`** — The rename cascades through the runtime, the CLI (`scm torch create learner`, `--learner/-L`), the builder and schema names (`LEARNERS`, `LearnerBehavior`, `UserDefinedLearner`), and the template directory (`cfg/torch/learners/`).
 - **Callbacks are routed by protocol** — The `GLOBAL_CALLBACKS` registry, the `callbacks_session` context manager, and `NamedCallbackList.register()` are gone. Pass participants to the trainer as `callbacks=[...]`; each one joins the events whose `on_*` method it defines. Ad-hoc lambdas become small callback classes — `ProgressBar` and `Printer` ship with the package.
@@ -999,7 +977,6 @@ The training loop was redesigned around protocol-routed callbacks. The rationale
 
 The following breaking changes were introduced by the learner-template restructure for multi-optimizer GAN training support:
 
-- **EMA support removed** — `TimmEmaWrapper`, the `cfg/torch/others/ema.yaml` configuration, and all `InferenceWrapper`-based EMA integration in `cmd_torch.py` and `torch/trainer.py` have been removed. If your training workflow relied on built-in EMA, you will need to manage EMA externally.
 - **Learner template schema restructured** — The `LEARNERS` key expects a list of `LearnerBehavior` entries (each with its own `NAME`, `LOSS`, `TRAINABLE_LAYERS`, `OPTIMIZER`, `FLOW`, and optional `INFERENCE_FLOW`). Previous single-optimizer configurations must be wrapped in a single-entry list.
 - **Separate loss and metric templates removed** — Losses and metrics are declared inline in the learner's flow, so `scm torch train` no longer takes `--loss` or `--metric`.
 

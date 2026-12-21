@@ -18,7 +18,7 @@ from structcast_model.builders.base import (
     OptimizerSegment,
 )
 from structcast_model.builders.schema import LearnerBehavior, Template, UserDefinedLearner
-from structcast_model.builders.utils import resolve_getter, resolve_object, statement_names, stored_names
+from structcast_model.builders.utils import resolve_getter, resolve_object, statement_names
 from structcast_model.utils.base import to_snake, unique
 
 _CHECKPOINT_OPTIONS = frozenset(
@@ -151,7 +151,7 @@ class TorchUserDefinedLearner(UserDefinedLearner[TorchLearnerBehavior]):
     EMA: dict[str, bool | dict[str, Any]] = Field(default_factory=dict)
     """The models an exponential moving average shadows, keyed by the model name.
 
-    `true` takes the defaults; a mapping carries the keyword arguments of
+    `true` takes the defaults. `false` disables the entry. A mapping carries the keyword arguments of
     `torch.optim.swa_utils.AveragedModel`, each value resolved like any other DSL value. The average
     is emitted as the learner attribute `ema_<model>`, updated once per Update and runnable from
     `INFERENCE_FLOW` under that name.
@@ -387,12 +387,8 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         lines: list[str] = []
         for model in self.ema:
             message = (
-                f'The exponential moving average of "{model}" cannot be built: the module carries DTensor '
-                "parameters, which an AveragedModel cannot average. Under FSDP2 the deepcopy an AveragedModel "
-                "takes is forbidden by the class fully_shard gives the module; under tensor parallelism the "
-                "copy succeeds, but the averaging kernel torch._foreach_lerp_ then refuses the mixed DTensor "
-                "and plain parameter list any partial plan produces. Drop the EMA entry, or train this model "
-                "under a strategy that keeps whole parameters: a single device or DDP."
+                f'The model "{model}" already carries DTensor parameters, which an AveragedModel cannot average '
+                "without a matching shadow prepared before sharding. Pass the unwrapped model and __strategy__."
             )
             lines += [
                 f'if any(type(p).__name__ == "DTensor" for p in {model}.parameters()):',
@@ -401,6 +397,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                 "# weights are the ones inside it. The average is only ever evaluated, never trained,",
                 "# so it stays in eval mode for the whole run.",
                 f"ema_{model} = {self.others[f'ema_{model}']}",
+                f"ema_{model}.requires_grad_(False)",
                 f"ema_{model}.eval()",
             ]
         return lines
@@ -450,7 +447,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                     "input, a parameter of the flow functions and steps, would stand in for it. Rename the input."
                 )
         units = [u for u in (*self.flow, *self.inference_flow) if not isinstance(u, OptimizerSegment)]
-        for name in unique([n for _, output, _ in units for n in stored_names(output)]):
+        for name in unique([n for _, output, _ in units for n in self.stored_names(output)]):
             if name in reserved:
                 raise SpecError(
                     f'A FLOW of the learner stores "{name}", which the generated learner already binds for a model, '
@@ -477,7 +474,11 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         inputs = self._forward_inputs
         inputs += ", " if inputs else ""
         defaults = ", ".join(f'"{m}": [p.requires_grad for p in {m}.parameters()]' for m in self.models)
-        instances = [f"{k} = {v}" for k, v in self.others.items() if k != v and k not in shadows] + self._ema_lines
+        if "__strategy__" in self.others or "__strategy__" in self.layers:
+            raise SpecError("The learner reserves __strategy__ for model preparation.")
+        instances = [f"{k} = {v}" for k, v in self.others.items() if k != v and k not in shadows]
+        live_args = ", ".join(f"{m!r}: {m}" for m in self.models)
+        shadow_args = ", ".join(f"{m!r}: ema_{m}" for m in self.ema)
         return f"""\
 class {self.classname}:
     \"\"\"Learner generated from a PyTorch learner template.
@@ -498,7 +499,10 @@ class {self.classname}:
     `kwargs.get`; the keywords given at construction are `**__kwargs__`, a name no flow reads by accident.
     \"\"\"
 
-    def __init__(self, {self._learner_models}, **__kwargs__):
+    def __init__(self, {self._learner_models}, *, __strategy__=None, **__kwargs__):
+        {sep.join(self._ema_lines)}
+        if __strategy__ is not None:
+            {self._learner_models}, = __strategy__.prepare({{{live_args}}}, {{{shadow_args}}}).values()
         device_type = next({self.models[0]}.parameters()).device.type
         {sep.join([f"{m}.zero_grad()" for m in self.models])}
         {sep.join([f"{k} = {v}" for k, v in initialized_layers.items() if k != v])}
@@ -506,6 +510,9 @@ class {self.classname}:
         {sep.join(self._forward_training_flow)}
         {sep.join(self._forward_inference_flow)}
         {sep.join([f"self.{k} = {k}" for k in self.others])}
+        if __strategy__ is not None:
+            for optimizer in self.optimizers.values():
+                structcast_model.torch.split_mixed_param_groups(optimizer)
         self._requires_grad_defaults = {{{defaults}}}
         self._steps = 0
         self._updates = 0
@@ -628,6 +635,8 @@ class TorchLearnerBuilder(BaseLearnerBuilder[TorchLearnerIntermediate]):
                     f'EMA names "{model}", which is not a model of the learner: an EMA key names a model the '
                     f"learner trains, which are {module.TRAINABLE_LAYERS}."
                 )
+            if config is False:
+                continue
             if (name := f"ema_{model}") in others or name in module.INPUTS or name in module.OUTPUTS:
                 raise SpecError(
                     f'The EMA of "{model}" is emitted as "{name}", which the learner already uses for a model, '
@@ -644,7 +653,7 @@ class TorchLearnerBuilder(BaseLearnerBuilder[TorchLearnerIntermediate]):
         return {
             "accumulate_gradients": module.ACCUMULATE_GRADIENTS,
             "mixed_precision_type": module.MIXED_PRECISION_TYPE,
-            "ema": list(module.EMA),
+            "ema": [name for name, config in module.EMA.items() if config is not False],
         }
 
     def _get_mixed_precision(

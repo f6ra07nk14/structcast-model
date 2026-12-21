@@ -411,7 +411,7 @@ def test_the_showcase_drops_its_average_for_a_run_that_shards(
     model = fully_shard(_showcase_model(generated, True))
     image, label = torch.randn(4, 3, 16, 16), torch.tensor([0, 1, 2, 3])
     TorchLearnerBuilder.from_path(SHOWCASE_YAML)()(generated / "averaged.py")
-    TorchLearnerBuilder.from_path(SHOWCASE_YAML)(parameters={"SHARED": {"ema": False}})(generated / "plain.py")
+    TorchLearnerBuilder.from_path(SHOWCASE_YAML)(parameters={"DEFAULT": {"ema": False}})(generated / "plain.py")
 
     with pytest.raises(ValueError, match="which an AveragedModel cannot average"):
         _load(generated / "averaged.py").Learner(model)
@@ -441,7 +441,7 @@ def test_the_image_classifier_learner_derives_both_precision_fields_from_one_par
     scripts = {}
     for arm in (None, "bfloat16", "float16"):
         path = generated / f"{arm}.py"
-        TorchLearnerBuilder.from_path(LEARNER_YAML)(parameters={"SHARED": {"mixed_precision_type": arm}})(path)
+        TorchLearnerBuilder.from_path(LEARNER_YAML)(parameters={"DEFAULT": {"mixed_precision_type": arm}})(path)
         scripts[arm] = path.read_text()
     TorchLearnerBuilder.from_path(LEARNER_YAML)()(generated / "default.py")
 

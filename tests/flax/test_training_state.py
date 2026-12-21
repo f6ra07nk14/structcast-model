@@ -29,6 +29,7 @@ from structcast_model.flax.trainer import (
     restore_training_state,
 )
 from structcast_model.loggers.base import NullLogger
+from structcast_model.loggers.state_backends import load_checkpoint, save_checkpoint
 from tests import FIXTURES_DIR
 
 CFG_DIR = FIXTURES_DIR / "cfg" / "flax"
@@ -113,9 +114,9 @@ class _RecordingLogger(NullLogger):
         self.states: list[tuple[dict[str, Any], str]] = []
         self.metrics: list[tuple[str, float, int]] = []
 
-    def log_state_dict(self, states: Any, name: str) -> None:
-        """Record the state dictionary and the name it is saved under."""
-        self.states.append((dict(states), name))
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        """Capture both payloads while the staged files still exist."""
+        self.states.append((load_checkpoint(directory), reference))
 
     def log_metric(self, name: str, value: float, step: int) -> None:
         """Record a logged best value."""
@@ -129,10 +130,11 @@ class _StateLogger(NullLogger):
         """Remember the state to hand back."""
         self.state = state
 
-    # `Any`, not `dict[str, Any]`: `NullLogger` fetches nothing and narrows the return to None.
-    def fetch_training_state(self, reference: str) -> Any:
-        """Return the prepared state whatever the reference is."""
-        return self.state
+    def download_checkpoint(self, reference: str, directory: Path) -> Path:
+        """Download a checkpoint with the saved state under test."""
+        save_checkpoint(directory, self.state, orbax=True)
+        (directory / "manifest.json").write_text('{"bests": []}')
+        return directory
 
 
 def _trainer(learner: Any, callbacks: list[Any]) -> FlaxTrainer:
@@ -166,7 +168,7 @@ def test_the_saver_writes_one_resumable_state_per_epoch(
 
     _trainer(make_learner(), [saver]).fit(epochs=2)
 
-    assert [name for _, name in recorder.states] == ["training_state", "training_state"]
+    assert len({reference for _, reference in recorder.states}) == 2
     states, _ = recorder.states[-1]
     assert sorted(states) == ["grad_scalers", "meta", "models", "optimizers"]
     assert states["grad_scalers"] == {}
@@ -209,21 +211,23 @@ def test_a_loss_scale_that_moved_comes_back_from_the_saved_state(
     assert restored.growth_interval == 1
 
 
-def test_the_best_criterion_saves_the_models_alone(
+def test_the_best_criterion_references_the_shared_epoch_checkpoint(
     make_learner: Callable[..., Any], strategy: FlaxDistributedStrategy
 ) -> None:
-    """Best-value weights are for inference, so they carry no optimizer state and no counters."""
+    """An improvement must reference the same weights saved for resume."""
     recorder = _RecordingLogger()
-    monitors = FlaxBestCriterion.from_criteria([], ["loss"], ["loss"], recorder, strategy)
+    monitors = FlaxBestCriterion.from_criteria([], ["loss"], ["loss"], recorder)
 
     assert [(monitor.target, monitor.mode) for monitor in monitors] == [("loss", "min")]
 
-    _trainer(make_learner(), list(monitors)).fit(epochs=1)
+    saver = FlaxTrainingStateSaver(logger=recorder, strategy=strategy, bests=monitors)
+    _trainer(make_learner(), [*monitors, saver]).fit(epochs=1)
 
     assert [(name, step) for name, _, step in recorder.metrics] == [("best_loss", 1)]
-    payload, name = recorder.states[0]
-    assert name == "best_loss"
-    assert list(payload) == ["model"]
+    (checkpoint,) = recorder.states
+    payload, reference = checkpoint
+    assert monitors[0].reference == reference
+    assert list(payload["models"]) == ["model"]
 
 
 def test_restoring_continues_the_run_the_saved_state_left_off(
@@ -233,7 +237,7 @@ def test_restoring_continues_the_run_the_saved_state_left_off(
 
     The counters matter as much as the weights: they are what every `on_update` consumer and save
     gate is indexed by, so a resume that restored the weights alone would count its next step as
-    the first -- the saved-but-never-restored hole `docs/adr/0018` closes.
+    the first.
     """
     recorder = _RecordingLogger()
     trained = make_learner()
@@ -320,7 +324,7 @@ def test_an_optimizer_rebuilt_differently_warns_naming_the_segment(
     """A rebuilt optimizer must be reported, not accepted in silence.
 
     optax rebuilds `tx` from configuration, so a swapped schedule restores cleanly and continues the
-    new one from the old step count: the loader says so rather than refusing, per `docs/adr/0015`.
+    new one from the old step count: the loader says so rather than refusing.
     """
     learner = make_learner()
     state = _saved_state(strategy, learner, optimizer_hashes={"optimizer": "saved-digest"})

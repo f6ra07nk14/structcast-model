@@ -62,16 +62,12 @@ def wandb_logger_with(monkeypatch: pytest.MonkeyPatch) -> Generator[Callable[[An
         """Reload the logger module and re-point its package shim at the reloaded object.
 
         `structcast_model.loggers` is a `LazySelectedImporter`, which caches every attribute it first
-        resolved, while `importlib.reload` leaves a *new* module object -- holding new class objects
-        -- in `sys.modules`. Without the re-point, the flat `loggers.WandbLogger` -- the attribute
-        the CLI reaches the logger through -- would keep serving what was resolved before the
-        reload, for the rest of the session.
+        resolved, while `importlib.reload` replaces the exported class. Rebind `loggers.WandbLogger`
+        so that the CLI sees the new class.
         """
         reloaded = importlib.reload(importlib.import_module(WANDB_LOGGER))
-        package, _, attribute = WANDB_LOGGER.rpartition(".")
-        shim = importlib.import_module(package)
-        for symbol in shim._imported_structure[attribute]:
-            setattr(shim, symbol, getattr(reloaded, symbol))
+        shim: Any = importlib.import_module("structcast_model.loggers")
+        shim.WandbLogger = reloaded.WandbLogger
         return reloaded
 
     def _reload_with(fake: Any) -> Any:

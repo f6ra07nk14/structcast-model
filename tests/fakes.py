@@ -1,8 +1,8 @@
 """Collaborators shared by the tests: the Learner boilerplate and an info driven without a trainer.
 
 Every test that runs a loop needs a full `Learner`, and most of its members are not what the test is
-about. The two classes here carry that part -- empty collaborators plus the host-owned counters of
-`docs/adr/0018` -- so each test's fake is only the behaviour it asserts on.
+about. The two classes here carry that part -- empty collaborators plus the host-owned counters -- so
+each test's fake is only the behaviour it asserts on.
 """
 
 from dataclasses import dataclass, field
@@ -12,7 +12,7 @@ from structcast_model.base_trainer import BaseInfo
 
 
 class CountingLearner:
-    """A `Learner` owning nothing, whose counters advance the way `docs/adr/0018` has a learner move them.
+    """A `Learner` owning nothing, that counts steps and updates.
 
     Subclasses override the members their test is about: the mappings are properties, and a step
     returning criteria overrides `training_step`/`inference_step`. A subclass whose training step
@@ -79,8 +79,8 @@ class CountingLearner:
 class SteppedInfo(BaseInfo[Any]):
     """Info carrying models and a drivable step count, for callbacks tested outside a training loop.
 
-    `BaseInfo.models` and `BaseInfo.step` are read-only views of the trainer's learner
-    (`docs/adr/0018`), so a test running a callback without a trainer drives them from here.
+    `BaseInfo.models` and `BaseInfo.step` are read-only views of the trainer's learner, so a test
+    running a callback without a trainer drives them from here.
     """
 
     named_models: dict[str, Any] = field(default_factory=dict)

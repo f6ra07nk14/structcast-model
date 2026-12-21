@@ -130,7 +130,7 @@ def test_keras_builder_structured_output_returns_dict() -> None:
 
 def test_keras_builder_cfg_convnext_builds_expected_topology() -> None:
     """Build Keras ConvNeXt model from cfg and check key topology outputs."""
-    parameters = {"DEFAULT": {"backbone": "tiny", "num_classes": 10}}
+    parameters: dict[str, dict[str, Any]] = {"DEFAULT": {"backbone": "tiny"}, "SHARED": {"num_classes": 10}}
     builder = KerasBuilder.from_path(CFG_DIR / "keras" / "models" / "ConvNeXtV2.yaml")
     built = builder(parameters=parameters, classname="ConvNeXtKerasTiny")
     assert built.classname == "ConvNeXtKerasTiny"
@@ -372,7 +372,7 @@ def test_keras_learner_never_sets_the_global_mixed_precision_policy() -> None:
     """The policy has to be in place before the models are built, which is before this learner exists.
 
     A learner that set it would apply it to nothing -- the models it receives are already built --
-    while looking like it had (`docs/adr/0016`).
+    while looking like it had.
     """
     raw = {**load_any(LEARNER_YAML), "MIXED_PRECISION": True, "MIXED_PRECISION_TYPE": "bfloat16"}
 
@@ -508,7 +508,7 @@ def test_keras_learner_rejects_two_segments_reporting_the_same_criterion() -> No
     """The training step merges its segments' criteria last-wins, so a clash loses one of them.
 
     The adapter only sees the names at run time and cannot tell a clash from an intended overwrite,
-    which makes distinct names the generator's job (`docs/adr/0016`).
+    which makes distinct names the generator's job.
     """
     raw = load_any(SEGMENTS_YAML)
     raw["LEARNERS"][1]["FLOW"].append(["eval: keras.ops.mean(errors_c)", "loss_ab", None])
@@ -704,7 +704,7 @@ def test_keras_learner_rejects_an_input_named_like_a_name_init_or_the_step_binds
 def test_the_keras_learner_templates_put_clipping_and_accumulation_in_the_optimizer(name: str) -> None:
     """Both knobs are Keras optimizer keywords, and the templates are what has to know that.
 
-    `CLIP` and `ACCUMULATE_GRADIENTS` are refused by the Keras learner schema (`docs/adr/0016`), so
+    `CLIP` and `ACCUMULATE_GRADIENTS` are refused by the Keras learner schema, so
     a template offering the parameters but dropping them anywhere else would silently train
     unclipped and unaccumulated -- which is what these two parameters exist to prevent.
     """
@@ -795,4 +795,12 @@ def test_keras_learner_rejects_a_flow_using_kwargs_other_than_by_literal_name(ex
     """Any other use of `kwargs` could need every entry, and every entry cannot be handed to the step."""
     raw = _reading(load_any(LEARNER_YAML), expression)
     with pytest.raises(SpecError, match='reads "kwargs" other than as kwargs.get'):
+        _ = KerasLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts
+
+
+def test_nested_output_cannot_overwrite_the_optimizer() -> None:
+    """A reserved name inside an unpacking target is still a local binding."""
+    raw = load_any(LEARNER_YAML)
+    raw["LEARNERS"][0]["FLOW"].append(["eval: ((x, x), x)", [["first", "optimizer"], "last"], None])
+    with pytest.raises(SpecError, match='Name "optimizer" is reserved'):
         _ = KerasLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts

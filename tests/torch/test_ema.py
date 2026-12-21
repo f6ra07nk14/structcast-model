@@ -1,4 +1,4 @@
-"""Runtime tests for the `EMA` shadow models a torch learner declares (`docs/adr/0021`).
+"""Runtime tests for the `EMA` shadow models a torch learner declares.
 
 The learner is generated from the linear fixture and driven with a real `torch.nn.Module`: what an
 average is worth depends on when it is blended, by how much, and whether it survives a checkpoint,
@@ -16,7 +16,11 @@ from structcast.core.exceptions import SpecError
 from torch.distributed.fsdp import fully_shard
 
 from structcast_model.builders.torch import TorchBuilder, TorchLearnerBuilder
-from structcast_model.torch.distributed import SingleDeviceStrategy, TensorParallelStrategy
+from structcast_model.torch.distributed import (
+    FullyShardedDataParallelStrategy,
+    SingleDeviceStrategy,
+    TensorParallelStrategy,
+)
 from structcast_model.torch.trainer import initial_model
 from structcast_model.utils.base import load_any
 from tests import FIXTURES_DIR
@@ -380,3 +384,67 @@ def test_a_model_owning_a_submodule_called_module_is_averaged_whole(tmp_path: Pa
     learner.training_step(**BATCH)
 
     assert set(learner.models["ema_model"].state_dict()) == {"n_averaged", "module.module.weight", "module.module.bias"}
+
+
+def test_generated_learner_prepares_meta_before_constructing_optimizer(
+    tmp_path: Path, single_process_gloo: None
+) -> None:
+    """The first optimizer update must affect the materialized shard and seed its independent average."""
+
+    def initialize(layer: torch.nn.Module) -> bool:
+        if isinstance(layer, torch.nn.Linear):
+            torch.nn.init.zeros_(layer.weight)
+            torch.nn.init.zeros_(layer.bias)
+            return True
+        return False
+
+    raw = _ema_raw()
+    raw["LEARNERS"][0]["INFERENCE_FLOW"] = AVERAGED_INFERENCE
+    TorchLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))()(tmp_path / "meta.py")
+    strategy = FullyShardedDataParallelStrategy(
+        device="cpu", initializers={"model": initialize}, reshard_after_forward=False
+    )
+    with torch.device("meta"):
+        model = _model(tmp_path)
+    learner = _load(tmp_path / "meta.py", "meta_learner").Learner(model, __strategy__=strategy)
+    shadow = learner.models["ema_model"]
+    assert not shadow.training
+    assert not next(shadow.parameters()).requires_grad
+    assert shadow.n_averaged.item() == 0
+    assert torch.count_nonzero(model.fc.weight.to_local()) == 0
+    learner.training_step(**BATCH)
+    learner.inference_step(**BATCH)
+    assert torch.count_nonzero(model.fc.weight.to_local()) > 0
+    seeded = shadow.module.fc.weight.to_local().clone()
+    torch.testing.assert_close(seeded, model.fc.weight.to_local())
+    learner.training_step(**BATCH)
+    torch.testing.assert_close(
+        shadow.module.fc.weight.to_local(), torch.lerp(seeded, model.fc.weight.to_local(), 0.001)
+    )
+    assert shadow.n_averaged.item() == 2
+
+
+def test_false_skips_the_declared_average(tmp_path: Path) -> None:
+    """A disabled entry must allocate no shadow and leave the learner step callable."""
+    learner = _learner(tmp_path, _ema_raw(EMA={"model": False}))
+    learner.training_step(**BATCH)
+    assert list(learner.models) == ["model"]
+    assert learner.updates == 1
+
+
+def test_deferred_resume_regenerates_only_unsaved_state(single_process_gloo: None) -> None:
+    """A checkpoint supplies parameters and persistent buffers, but no temporary lookup tables."""
+    with torch.device("meta"):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 2), torch.nn.Module())
+        model[1].register_buffer("table", torch.zeros(2), persistent=False)
+        average = torch.optim.swa_utils.AveragedModel(model).requires_grad_(False)
+
+    def initialize(layer: torch.nn.Module) -> bool:
+        assert layer is model[1]
+        layer.get_buffer("table").fill_(3)
+        return True
+
+    strategy = FullyShardedDataParallelStrategy(device="cpu", resume=True, initializers={"model": initialize})
+    strategy.prepare({"model": model}, {"model": average})
+    for module in (model, average.module):
+        torch.testing.assert_close(module.get_buffer("1.table"), torch.full((2,), 3.0))

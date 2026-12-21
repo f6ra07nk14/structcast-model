@@ -42,6 +42,15 @@ class Logger(Protocol):
     def log_metrics(self, metrics: Mapping[str, float], step: int) -> None:
         """Log several metric values at the given step."""
 
+    def checkpoint_reference(self, name: str) -> str:
+        """Return the location of a new checkpoint in the active run."""
+
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        """Publish a complete checkpoint and wait for the transfer."""
+
+    def download_checkpoint(self, reference: str, directory: Path) -> Path:
+        """Download a checkpoint into local staging and return its root."""
+
     def log_state_dict(self, states: Mapping[str, Any], name: str) -> None:
         """Log a state dictionary under the given artifact name."""
 
@@ -84,6 +93,17 @@ class NullLogger(Logger):
 
     def log_metrics(self, metrics: Mapping[str, float], step: int) -> None:
         """Discard the metric values."""
+
+    def checkpoint_reference(self, name: str) -> str:
+        """Return a temporary name for a discarded checkpoint."""
+        return name
+
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        """Discard the checkpoint."""
+
+    def download_checkpoint(self, reference: str, directory: Path) -> Path:
+        """Only local paths can be loaded without a run."""
+        raise ValueError(f"Cannot fetch checkpoint {reference!r} without a logger.")
 
     def log_state_dict(self, states: Mapping[str, Any], name: str) -> None:
         """Discard the state dictionary."""

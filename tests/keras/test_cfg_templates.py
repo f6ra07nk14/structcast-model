@@ -100,7 +100,7 @@ PAIRS: dict[str, Pair] = {
     ),
     "VisionTransformer": (
         "VisionTransformer",
-        {"base": {"dim": 16, "heads": 2, "depth": 1, "image_size": 16, "patch_size": 8, "num_classes": 10}},
+        {"base": {"dim": 16, "heads": 2, "depth": 1}, "SHARED": {"image_size": 16, "patch_size": 8, "num_classes": 10}},
         None,
         "ImageClassifier",
         {},
@@ -108,7 +108,7 @@ PAIRS: dict[str, Pair] = {
     ),
     "SmallLanguageModel": (
         "SmallLanguageModel",
-        {"tiny": {"dim": 16, "heads": 2, "depth": 1, "max_seq_len": 8, "vocab_size": 12}},
+        {"tiny": {"dim": 16, "heads": 2, "depth": 1}, "SHARED": {"max_seq_len": 8, "vocab_size": 12}},
         None,
         "SmallLanguageModel",
         {},
@@ -181,11 +181,11 @@ def test_the_language_model_rotates_its_attention_rather_than_looking_a_position
     heads_merged = np.einsum("bhqk,bkhd->bqhd", weights / weights.sum(-1, keepdims=True), value)
     assert np.allclose(attended, heads_merged.reshape(batch, seq, dim) @ out_kernel + out_bias, atol=1e-5)
 
-    traced = model_parameters["tiny"]["max_seq_len"]
+    traced = model_parameters["SHARED"]["max_seq_len"]
     tokens = rng.integers(0, 12, (batch, 3 * traced)).astype("int64")
     logits = keras.ops.convert_to_numpy(module.Model()(tokens)["logits"])
 
-    assert logits.shape == (batch, 3 * traced, model_parameters["tiny"]["vocab_size"])
+    assert logits.shape == (batch, 3 * traced, model_parameters["SHARED"]["vocab_size"])
     assert np.isfinite(logits).all()
 
 
@@ -268,8 +268,8 @@ def test_a_shipped_learner_accumulates_over_the_window_its_optimizer_was_given(t
 
 
 SHOWCASE_PARAMETERS: dict[str, dict[str, Any]] = {
-    "base": {"dim": 16, "heads": 2, "depth": 2, "image_size": 16, "patch_size": 8, "num_classes": 10},
-    "SHARED": {"drop_path_rate": 0.0},
+    "base": {"dim": 16, "heads": 2, "depth": 2},
+    "SHARED": {"image_size": 16, "patch_size": 8, "num_classes": 10, "drop_path_rate": 0.0},
 }
 """The showcase Vision Transformer: two blocks, and the stochastic depth of the recipe switched off.
 
@@ -380,7 +380,7 @@ def test_the_showcase_average_can_be_left_out_by_parameter(tmp_path: Path) -> No
     accumulation window silently dropped with it would change what the run measures.
     """
     model = _model(tmp_path, "VisionTransformer", SHOWCASE_PARAMETERS, None)
-    learner = _learner(tmp_path, "ImageClassifierShowcase", {"SHARED": {"ema": False}}, model=model)
+    learner = _learner(tmp_path, "ImageClassifierShowcase", {"DEFAULT": {"ema": False}}, model=model)
 
     optimizer = learner.optimizers["optimizer"]
 
@@ -423,7 +423,7 @@ def test_the_image_classifier_learner_derives_both_precision_fields_from_one_par
     reached by setting the parameter to `null`, which is the only spelling that clears both fields.
     """
     policies = {}
-    for name, parameters in (("default", {}), ("float32", {"SHARED": {"mixed_precision_type": None}})):
+    for name, parameters in (("default", {}), ("float32", {"DEFAULT": {"mixed_precision_type": None}})):
         path = tmp_path / f"{name}.py"
         KerasLearnerBuilder.from_path(LEARNERS / "ImageClassifier.yaml")(parameters=parameters)(path)
         learner_type = _load(path, f"precision_{name}").Learner
@@ -453,7 +453,7 @@ def test_every_shipped_recipe_learner_defaults_to_the_unscaled_bfloat16_policy(n
 
 
 IMAGE_CLASSIFIERS: dict[str, dict[str, Any]] = {
-    "ImageClassifier": {"SHARED": {"mixed_precision_type": "bfloat16"}},
+    "ImageClassifier": {"DEFAULT": {"mixed_precision_type": "bfloat16"}},
     "ImageClassifierShowcase": {},
 }
 """The two templates of one image-classification recipe, each in the parametrization of its mixed arm.

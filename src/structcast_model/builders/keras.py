@@ -19,7 +19,7 @@ from structcast_model.builders.base import (
     OptimizerSegment,
 )
 from structcast_model.builders.schema import LearnerBehavior, Template, UserDefinedLearner
-from structcast_model.builders.utils import optimizer_hash, statement_names, stored_names
+from structcast_model.builders.utils import optimizer_hash, statement_names
 from structcast_model.utils.base import unique
 
 _STATEFUL_KERAS_LAYERS = frozenset(
@@ -413,7 +413,7 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
                     "learner's own inference flow, so one of the two definitions would silently replace the "
                     "other: rename the optimizer."
                 )
-            names = [n for n in unique([n for _, o, _ in units for n in stored_names(o)]) if n in self.outputs]
+            names = [n for n in unique([n for _, o, _ in units for n in self.stored_names(o)]) if n in self.outputs]
             for name in names:
                 if name in owners:
                     raise SpecError(
@@ -522,7 +522,9 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
     def _get_forward_training_flow(self) -> list[str]:
         """Get the `_flow_<optimizer>` closure of every segment and its binding, as lines of the `__init__` body."""
         indent = " " * 4
-        elsewhere = {name for units, _ in self._segments for _, output, _ in units for name in stored_names(output)}
+        elsewhere = {
+            name for units, _ in self._segments for _, output, _ in units for name in self.stored_names(output)
+        }
         lines: list[str] = []
         for units, segment in self._segments:
             owned = segment.trainable_layers
@@ -562,7 +564,7 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
         """
         closed = {"self", "kwargs", *self.models, *self.others, *self.layers}
         units = [u for u in (*self.flow, *self.inference_flow) if not isinstance(u, OptimizerSegment)]
-        stored = [n for _, output, _ in units for n in stored_names(output)]
+        stored = [n for _, output, _ in units for n in self.stored_names(output)]
         for name in unique([*self.models, *self.others, *self.layers, *self.inputs, *stored]):
             if name in self._init_locals:
                 raise SpecError(
@@ -631,6 +633,7 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
         )
         uses_ema = bool(self._averaging)
         if uses_ema:
+            body.append("self._ema_active = False")
             body.append('self._ema_optimizers = [inner for inner in inners if getattr(inner, "use_ema", False)]')
         body.append("self._steps = 0")
         body.append("self._last_updates = 0")
@@ -647,6 +650,8 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
         ema_doc = ""
         if uses_ema:
             inference = [
+                "if self._ema_active:",
+                f"{indent}return self._inference_step({evaluated})",
                 "# On the averaged weights, not the trained ones: a Keras optimizer keeps its EMA",
                 "# beside the variables and only writes it back when training ends, so the flow",
                 "# would otherwise read the raw weights. The `finally` is what keeps a flow that",
@@ -658,13 +663,10 @@ class KerasLearnerIntermediate(LearnerIntermediate[KerasOptimizerSegment]):
                 f"{indent}structcast_model.keras.swap_ema_weights(self._ema_optimizers)",
             ]
             ema_doc = """
-    An optimizer of this learner averages its weights (`use_ema`), so `inference_step` swaps that
-    average into the variables the optimizer owns around the inference flow and swaps the trained
-    weights back after it. The averaged weights are the optimizer's, which blends them on every
-    `apply` -- accumulation no-ops included -- and the swap is a copy in both directions, so
-    training resumes bit-exactly where it paused. Before the first update there is no average to
-    read -- Keras starts it at zero and seeds it from the weights -- so an evaluation there reports
-    the weights the learner was given.
+    Keras updates the optimizer average (`use_ema`) on every apply, including accumulation
+    steps. The trainer swaps averages in once per validation stage. A standalone
+    `inference_step` performs its own swap and restores the trained weights on exit.
+    Evaluation before the first update uses the initial model weights.
 """
         models = ", ".join(f"{name!r}: self.{name}" for name in self.models)
         optimizers = ", ".join(f"{s.optimizer!r}: self._segment_{s.optimizer}.optimizer" for _, s in self._segments)

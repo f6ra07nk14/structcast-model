@@ -29,10 +29,6 @@ import keras
 from structcast_model.builders.keras import KerasBuilder, KerasLearnerBuilder
 from structcast_model.keras.adapters import select_backend_adapter
 from structcast_model.keras.distributed import REJECTED, KerasDistributedStrategy
-
-# The protocol the trainer and the checkpoint callbacks are written against lives on the torch side;
-# importing it here is what the Flax twin does, and pulls in no Keras backend.
-from structcast_model.torch.distributed import DistributedStrategy
 from tests import FIXTURES_DIR
 
 CFG_DIR = FIXTURES_DIR / "cfg" / "keras"
@@ -73,16 +69,6 @@ def _run(source: str, tmp_path: Path, *args: str, backend: str, **environment: s
 # ---------------------------------------------------------------------------
 # Validation: what a strategy refuses before a model exists
 # ---------------------------------------------------------------------------
-
-
-def test_the_strategy_satisfies_the_distributed_strategy_protocol() -> None:
-    """The trainer and the checkpoint callbacks accept any strategy structurally, so this is the contract.
-
-    The torch protocol is the one they are written against, and this backend's strategy has to
-    satisfy it member for member -- `data_rank` and `data_world_size` included, which is what a
-    Keras run's loader and seeding would read if it ever grew ranks of its own.
-    """
-    assert isinstance(KerasDistributedStrategy(), DistributedStrategy)
 
 
 def test_an_unknown_preset_is_refused() -> None:
@@ -265,6 +251,24 @@ y = np.asarray([[1.0, -1.0], [0.5, 0.25], [0.0, 1.0], [-0.5, 0.5]] * 2, "float32
 variables = {v.path: str(getattr(v.value.sharding, "spec", "single")) for v in model.variables}
 losses = [learner.training_step(x=x, y=y)["loss"] for _ in range(3)]
 batch = strategy.shard_batch({"x": x, "y": y})
+if preset in ("fsdp", "tp"):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from structcast_model.loggers.state_backends import save_checkpoint, load_checkpoint, orbax_weights_to_numpy
+    with TemporaryDirectory() as temp:
+        state = strategy.state_dict(learner.models, learner.optimizers, native=True)
+        before = model.variables[0].value
+        save_checkpoint(Path(temp), state, orbax=True)
+        exported = orbax_weights_to_numpy(Path(temp) / "weights" / "models")["model"]
+        for part in model.variables[0].path.split("/"):
+            exported = exported[part]
+        assert isinstance(exported, np.ndarray)
+        np.testing.assert_array_equal(exported, before)
+        model.variables[0].assign(np.zeros(before.shape, "float32"))
+        restored = load_checkpoint(Path(temp), state)
+        strategy.load_state_dict(learner.models, learner.optimizers, None, restored)
+        assert model.variables[0].value.sharding == before.sharding
+        np.testing.assert_array_equal(model.variables[0].value, before)
 print(json.dumps({
     "replicas": strategy.replicas,
     "variables": variables,
@@ -481,7 +485,7 @@ def test_the_tensorflow_dp_preset_trains_under_mirrored_strategy(
     scaling this run would take steps twice the size and diverge from the reference by the second.
 
     The counters are asserted beside them because the replicated wrapper must leave the learner's
-    host bookkeeping eager (`docs/adr/0018`): it wraps the inner flow, not the public step.
+    host bookkeeping eager: it wraps the inner flow, not the public step.
     """
     result = _run(TENSORFLOW_SCRIPT, tmp_path, str(generated), "dp", backend="tensorflow")
 
@@ -769,7 +773,7 @@ def test_the_mirrored_path_refuses_a_learner_exposing_no_flow_functions() -> Non
     """Wrapping the public steps instead would trace the counters, so an empty mapping is an error.
 
     A generated learner hands its inner flows over and keeps `training_step` eager, so the host-side
-    counters of `docs/adr/0018` keep running in Python. Wrapping a public step instead traces that
+    counters keep running in Python. Wrapping a public step instead traces that
     bookkeeping into a `tf.function`, where the increments freeze at trace time and the run reports
     counts that never move -- silently. `flow_functions` is part of the `Learner` protocol for
     exactly this reason, and a mapping that is empty here is refused rather than worked around. One
@@ -859,19 +863,25 @@ def build(directory, preset, seed):
     return strategy, model, norm, learner, kernels
 
 # Saves a training state the way a run does: through the callback the training CLI registers.
-def checkpoint(strategy, learner, x, y):
+def checkpoint(strategy, learner, x, y, out):
     from structcast_model.base_trainer import SimpleDataProvider
     from structcast_model.keras.trainer import KerasTracker, KerasTrainer, KerasTrainingStateSaver
     from structcast_model.loggers.base import NullLogger
 
+    from pathlib import Path
+    from shutil import copytree
+    from structcast_model.keras.trainer import restore_training_state
+    from structcast_model.loggers.state_backends import load_checkpoint
+    target = Path(out) / "checkpoint"
+
     class Recorder(NullLogger):
-        def __init__(self):
-            self.states = []
+        def publish_checkpoint(self, directory, reference):
+            copytree(directory, target)
 
-        def log_state_dict(self, states, name):
-            self.states.append(states)
+        def download_checkpoint(self, reference, directory):
+            return copytree(target, directory / "fetched")
 
-    recorder = Recorder()
+    recorder = Recorder() if strategy.is_main else NullLogger()
     saver = KerasTrainingStateSaver(logger=recorder, strategy=strategy)
     saver.on_epoch_end(KerasTrainer(
         learner=learner,
@@ -879,7 +889,13 @@ def checkpoint(strategy, learner, x, y):
         data=SimpleDataProvider(training_dataset=[{"x": x, "y": y}]),
         callbacks=[saver],
     ))
-    return recorder.states[-1]
+    before = kernel_of(learner.models["model"])
+    learner.models["model"].variables[0].assign(np.zeros_like(before))
+    restore_training_state(
+        resume="download", strategy=strategy, models=learner.models, learner=learner, start_epoch=1, logger=recorder
+    )
+    assert kernel_of(learner.models["model"]) == before
+    return load_checkpoint(target)
 
 # Reads one variable back out of a saved state, which nests it under the segments of its path.
 def saved(state, variable):
@@ -906,7 +922,7 @@ def worker(rank, directory, out):
     loss = learner.training_step(x=X[half], y=Y[half])["loss"]
     norm(keras.ops.convert_to_tensor(X[half]), training=True)
     before = np.asarray(keras.ops.convert_to_numpy(norm.moving_mean.value)).tolist()
-    state = checkpoint(strategy, learner, X[half], Y[half])
+    state = checkpoint(strategy, learner, X[half], Y[half], out)
     payload = report(model, norm, loss)
     payload.update(kernels)
     payload["moving_mean_before"] = before
@@ -954,7 +970,7 @@ def test_the_torch_dp_preset_averages_the_gradients_and_the_criteria(torch_ranks
 def test_the_torch_dp_preset_starts_every_rank_from_rank_zeros_weights(torch_ranks: dict[str, Any]) -> None:
     """The ranks must be made identical by the broadcast, not by the habit of seeding them the same.
 
-    That habit is exactly what `docs/adr/0003` puts the broadcast behind the strategy for: a run
+    The strategy broadcasts initial weights so a run
     whose ranks initialize apart -- a seed derived from the rank, a weight file read on rank 0 only
     -- would otherwise train two different models against one averaged gradient and report neither.
     The ranks here are seeded differently on purpose, so a missing broadcast shows up immediately.
@@ -989,3 +1005,40 @@ def test_the_torch_dp_preset_reconciles_the_normalization_statistics_when_a_stat
     expected = [(a + b) / 2 for a, b in zip(rank0["moving_mean_before"], rank1["moving_mean_before"], strict=True)]
     assert rank0["moving_mean"] == pytest.approx(expected, rel=1e-6)
     assert rank0["saved_moving_mean"] == pytest.approx(expected, rel=1e-6)
+
+
+def test_tensorflow_resume_preserves_replica_local_statistics(tmp_path: Path) -> None:
+    """The primary replica supplies inference weights, while resume needs both running means."""
+    result = _run(
+        """
+import json
+from pathlib import Path
+import tensorflow as tf
+tf.config.set_logical_device_configuration(
+    tf.config.list_physical_devices("CPU")[0], [tf.config.LogicalDeviceConfiguration()] * 2
+)
+import keras
+from structcast_model.keras.distributed import KerasDistributedStrategy
+from structcast_model.loggers.state_backends import save_checkpoint, load_checkpoint
+
+strategy = KerasDistributedStrategy(preset="dp")
+with strategy.activate():
+    norm = keras.layers.BatchNormalization(momentum=0.)
+    model = keras.Sequential([keras.Input((1,)), norm])
+
+def step():
+    rank = tf.distribute.get_replica_context().replica_id_in_sync_group
+    return model(tf.ones((2, 1)) * tf.cast(rank + 1, tf.float32), training=True)
+
+strategy._mirrored.run(step)
+state = strategy.state_dict({"model": model})
+directory = Path(__file__).parent
+save_checkpoint(directory, state, orbax=False)
+norm.moving_mean.assign([0.])
+strategy.load_state_dict({"model": model}, {}, None, load_checkpoint(directory))
+print(json.dumps({"means": [float(v.numpy()[0]) for v in norm.moving_mean.value.values]}))
+""",
+        tmp_path,
+        backend="tensorflow",
+    )
+    assert result["means"] == [1.0, 2.0]

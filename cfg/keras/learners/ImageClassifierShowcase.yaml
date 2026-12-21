@@ -6,12 +6,9 @@
 # framework has no mechanism of its own, so either key here is rejected as an unknown field
 # (REFERENCE.md, "EMA").
 #
-#   scm keras train \
-#     --model cfg/keras/models/VisionTransformer.yaml \
-#     --learner cfg/keras/learners/ImageClassifierShowcase.yaml \
-#     -p "SHARED: {gradient_checkpointing: true}" -p "base: {drop_path_rate: 0.0}"
+#   scm keras create learner cfg/keras/learners/ImageClassifierShowcase.yaml -o learner.py
 #
-# 1. Gradient checkpointing is a model-side field, not a learner one, so the "-p" above is what turns
+# 1. Gradient checkpointing is a model-side field, not a learner one, so SHARED.gradient_checkpointing turns
 #    it on: it sets "GRADIENT_CHECKPOINTING" on the Vision Transformer's "Block" section, whose
 #    generated "call" then wraps "_call_body" in "keras.remat" on the training path. Keras takes the
 #    bare "true" only -- "keras.remat" has no options, and a non-empty mapping is rejected at build
@@ -19,10 +16,7 @@
 #    with it because the build refuses otherwise: "keras.remat" re-draws seeds on the recomputation,
 #    and a block's "DropPath" is a "keras.layers.Dropout" one TYPE sublayer down. At rate 0 it draws
 #    nothing, so the two passes agree; at any other rate the build stops instead of training on
-#    gradients that silently disagree with the forward pass. It goes on the selected size group and
-#    not on SHARED: the model reads the rate inside a "_jinja_group_" scope, which a "SHARED:"
-#    override alone does not reach, so -p "SHARED: {drop_path_rate: 0.0}" leaves the ramp at 0.1 and
-#    the build is refused anyway.
+#    gradients that silently disagree with the forward pass. Set SHARED.drop_path_rate to 0.0.
 PARAMETERS:
   DEFAULT:
     lr: 1.0e-3
@@ -68,7 +62,7 @@ LEARNERS:
     #    average -- there is no "ema_model" to point it at. It still validates over the averaged
     #    weights: the generated "inference_step" swaps them into the model around the flow and puts
     #    the trained ones back afterwards.
-    #    "-p "SHARED: {ema: false}"" drops both keywords. Nothing on this backend needs that -- it is
+    #    "-p "DEFAULT: {ema: false}"" drops both keywords. Nothing on this backend needs that -- it is
     #    the torch twin whose FSDP2 runs refuse an average by design -- but the knob is spelled the
     #    same way on all three templates.
     OPTIMIZER:

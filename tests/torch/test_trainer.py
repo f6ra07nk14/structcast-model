@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
+from shutil import copytree
 from typing import Any
 
 import pytest
@@ -21,6 +23,7 @@ from structcast_model.torch.trainer import (
     get_torch_device,
     initial_distributed_env,
     initial_model,
+    restore_training_state,
 )
 from tests.fakes import CountingLearner, SteppedInfo
 import torch
@@ -523,22 +526,23 @@ def test_torch_tracker_from_criteria_auto_detects_non_distributed() -> None:
 
 
 class _RecordingLogger(NullLogger):
-    """Logger recording only the state dictionaries, which is all the saver produces."""
+    """Keep a published checkpoint for an offline restore."""
 
-    def __init__(self) -> None:
-        """Start with nothing recorded."""
-        self.states: list[tuple[dict[str, Any], str]] = []
+    def __init__(self, path: Path) -> None:
+        self.path = path
 
-    def log_state_dict(self, states: Any, name: str) -> None:
-        """Record the state dictionary the saver hands over."""
-        self.states.append((dict(states), name))
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        copytree(directory, self.path)
 
 
-def test_training_state_saver_records_everything_needed_to_resume() -> None:
-    """A run is resumed from the weights, the optimizer state, and the loop counters together."""
+@pytest.mark.parametrize("dcp", [False, True])
+def test_training_state_saver_records_everything_needed_to_resume(tmp_path: Path, dcp: bool) -> None:
+    """Inference consumes bare weights, while resuming also requires EMA count and optimizer state."""
     model = torch.nn.Linear(4, 2)
+    ema = torch.optim.swa_utils.AveragedModel(model)
+    ema.update_parameters(model)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-    learner = _StubLearner(models={"model": model}, optimizers={"opt": optimizer})
+    learner = _StubLearner(models={"model": model, "ema_model": ema}, optimizers={"opt": optimizer})
     trainer = TorchTrainer(
         device="cpu",
         learner=learner,
@@ -547,13 +551,28 @@ def test_training_state_saver_records_everything_needed_to_resume() -> None:
     )
     trainer.epoch = 3
     learner.restore_counters(steps=7, updates=2)
-    recorder = _RecordingLogger()
-    TrainingStateSaver(logger=recorder, strategy=SingleDeviceStrategy(device="cpu")).on_epoch_end(trainer)
-    states, name = recorder.states[0]
-    assert name == "training_state"
-    assert "weight" in states["models"]["model"]
-    assert states["optimizers"]["opt"]["param_groups"][0]["lr"] == 0.1
-    assert states["meta"] == {"epoch": 3, "step": 7, "update": 2}
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    strategy = SingleDeviceStrategy(device="cpu")
+    TrainingStateSaver(logger=recorder, strategy=strategy, dcp=dcp).on_epoch_end(trainer)
+    if not dcp:
+        weights = torch.load(recorder.path / "weights.pt", weights_only=True)
+        torch.nn.Linear(4, 2).load_state_dict(weights["ema_model"], strict=True)
+    ema.n_averaged.zero_()
+    ema.get_parameter("module.weight").detach().zero_()
+    learner.restore_counters(steps=0, updates=0)
+    optimizer.param_groups[0]["lr"] = 2.0
+    epoch = restore_training_state(
+        resume=str(recorder.path),
+        strategy=strategy,
+        models=learner.models,
+        learner=learner,
+        start_epoch=1,
+        logger=recorder,
+    )
+    assert (epoch, learner.steps, learner.updates) == (4, 7, 2)
+    assert optimizer.param_groups[0]["lr"] == 0.1
+    assert int(ema.n_averaged) == 1
+    torch.testing.assert_close(ema.module.weight, model.weight)
 
 
 class _RecordingStrategy(SingleDeviceStrategy):
@@ -565,7 +584,9 @@ class _RecordingStrategy(SingleDeviceStrategy):
         self.calls: list[dict[str, Any]] = []
         self.pairings: list[Any] = []
 
-    def state_dict(self, models: Any, optimizers: Any = None, optimizer_models: Any = None) -> dict[str, Any]:
+    def state_dict(
+        self, models: Any, optimizers: Any = None, optimizer_models: Any = None, *, sharded: bool = False
+    ) -> dict[str, Any]:
         """Record the models and pairing handed over, returning a state no plain `state_dict()` could produce."""
         self.calls.append(dict(models))
         self.pairings.append(optimizer_models)
@@ -620,9 +641,7 @@ class _BestRecordingLogger(NullLogger):
 
 def test_from_criteria_builds_one_wired_monitor_per_criterion() -> None:
     """The CLI hands its criteria lists straight to this factory, so the modes must map correctly."""
-    monitors = TorchBestCriterion.from_criteria(
-        ["acc"], ["loss"], ["acc"], _BestRecordingLogger(), SingleDeviceStrategy(device="cpu")
-    )
+    monitors = TorchBestCriterion.from_criteria(["acc"], ["loss"], ["acc"], _BestRecordingLogger())
     assert [(monitor.target, monitor.mode) for monitor in monitors] == [("acc", "max"), ("loss", "min")]
     assert all(len(monitor.callbacks) == 1 for monitor in monitors)
 
@@ -630,7 +649,7 @@ def test_from_criteria_builds_one_wired_monitor_per_criterion() -> None:
 def test_from_criteria_monitor_logs_the_best_value_each_epoch() -> None:
     """The best value must land in the run as a metric: that is what makes a run comparable afterwards."""
     logger = _BestRecordingLogger()
-    (monitor,) = TorchBestCriterion.from_criteria([], ["val_loss"], [], logger, SingleDeviceStrategy(device="cpu"))
+    (monitor,) = TorchBestCriterion.from_criteria([], ["val_loss"], [], logger)
     info = SteppedInfo(named_models={"model": torch.nn.Linear(4, 2)})
     info.epoch, info.current_step = 1, 5
     info.history[1] = {"val_loss": 0.3}
@@ -639,49 +658,24 @@ def test_from_criteria_monitor_logs_the_best_value_each_epoch() -> None:
     assert logger.states == []
 
 
-@pytest.mark.parametrize(("save_criteria", "expected"), [(["val_loss"], ["best_val_loss"]), ([], [])])
-def test_from_criteria_saves_the_state_only_for_save_criteria(save_criteria: list[str], expected: list[str]) -> None:
-    """Weights are only written for criteria the user asked to save, since every save costs disk space."""
-    logger = _BestRecordingLogger()
-    (monitor,) = TorchBestCriterion.from_criteria(
-        [], ["val_loss"], save_criteria, logger, SingleDeviceStrategy(device="cpu")
-    )
-    info = SteppedInfo(named_models={"model": torch.nn.Linear(4, 2)})
-    info.epoch, info.current_step = 1, 5
-    info.history[1] = {"val_loss": 0.3}
-    monitor.on_epoch_end(info)
-    assert logger.states == expected
-
-
-def test_from_criteria_does_not_save_a_stale_best() -> None:
-    """A best reached at an earlier step must not overwrite the saved weights of the current models."""
-    logger = _BestRecordingLogger()
-    (monitor,) = TorchBestCriterion.from_criteria(
-        [], ["val_loss"], ["val_loss"], logger, SingleDeviceStrategy(device="cpu")
-    )
-    info = SteppedInfo(named_models={"model": torch.nn.Linear(4, 2)})
-    info.epoch, info.current_step = 1, 5
-    info.history[1] = {"val_loss": 0.3}
-    monitor.on_epoch_end(info)
-    info.epoch, info.current_step = 2, 9
-    info.history[2] = {"val_loss": 0.9}
-    monitor.on_epoch_end(info)
-    assert logger.states == ["best_val_loss"]
-
-
-def test_from_criteria_saves_the_states_the_strategy_produced() -> None:
-    """The saved weights must come from the strategy, which is what makes them wrapper-free and gathered.
-
-    Calling `state_dict()` on the models directly would write shards under FSDP2 and `module.*` keys
-    under DDP, neither of which any loader accepts.
-    """
-    logger = _BestRecordingLogger()
+def test_two_improvements_share_one_weights_snapshot(tmp_path: Path) -> None:
+    """The monitors record decisions and the saver runs one collective for the entire epoch."""
+    logger = _RecordingLogger(tmp_path / "checkpoint")
     strategy = _RecordingStrategy()
     model = torch.nn.Linear(4, 2)
-    (monitor,) = TorchBestCriterion.from_criteria([], ["val_loss"], ["val_loss"], logger, strategy)
-    info = SteppedInfo(named_models={"model": model})
-    info.epoch, info.current_step = 1, 5
-    info.history[1] = {"val_loss": 0.3}
-    monitor.on_epoch_end(info)
+    bests = TorchBestCriterion.from_criteria(["acc"], ["loss"], ["acc", "loss"], logger)
+    trainer = TorchTrainer(
+        device="cpu",
+        learner=_StubLearner(models={"model": model}),
+        tracker=TorchTracker.from_criteria(["loss"], distributed=False),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    trainer.epoch = 1
+    trainer.history[1] = {"loss": 0.3, "acc": 0.9}
+    for monitor in bests:
+        monitor.on_epoch_end(trainer)
+    TrainingStateSaver(logger=logger, strategy=strategy, bests=bests).on_epoch_end(trainer)
     assert strategy.calls == [{"model": model}]
-    assert logger.payloads == [{"gathered": True}]
+    assert torch.load(logger.path / "weights.pt", weights_only=True) == {"gathered": True}
+    assert bests[0].reference == bests[1].reference
+    assert all(monitor.improved for monitor in bests)

@@ -1,17 +1,19 @@
 """Base trainer for training a model."""
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from logging import getLogger
 from math import inf
 from operator import gt, lt
 from time import time
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, TypeVar, cast
 
 from typing_extensions import Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     import tqdm
+
+    from structcast_model.loggers.base import Logger
 else:
     from structcast.utils.lazy_import import LazyModuleImporter
 
@@ -610,6 +612,9 @@ class BestCriterion(Generic[ModelT]):
     Named ``callbacks`` (not ``on_best``) so the field cannot shadow the protocol method name in
     an isinstance check."""
 
+    save: bool = False
+    improved: bool = field(default=False, init=False)
+    reference: str | None = field(default=None, init=False)
     _step: int = field(default=0, repr=False)
     _best: float = field(init=False, repr=False)
     _compare: Callable[[float, float], bool] = field(init=False, repr=False)
@@ -629,15 +634,56 @@ class BestCriterion(Generic[ModelT]):
         """Get the best criterion value found."""
         return self._best
 
+    @classmethod
+    def from_criteria(
+        cls,
+        higher_criteria: Sequence[str],
+        lower_criteria: Sequence[str],
+        save_criteria: Collection[str],
+        logger: "Logger",
+    ) -> list[Self]:
+        """Build monitors that log best values before the epoch saver records their references."""
+        monitors: list[Self] = []
+        for target in higher_criteria:
+            monitors.append(
+                cls(target=target, mode="max", save=target in save_criteria, callbacks=[_BestLogger(logger)])
+            )
+        for target in lower_criteria:
+            monitors.append(
+                cls(target=target, mode="min", save=target in save_criteria, callbacks=[_BestLogger(logger)])
+            )
+        return monitors
+
+    def restore(self, value: float | None, step: int, reference: str | None) -> None:
+        """Resume the historical value without triggering an improvement."""
+        self._best = (inf if self.mode == "min" else -inf) if value is None else value
+        self._step = step
+        self.reference = reference
+        self.improved = False
+
     def on_epoch_end(self, info: BaseInfo[ModelT]) -> None:
         """Check and update the best criterion."""
+        self.improved = False
         current: float | None = info.logs().get(self.target, None)
         if current is not None:
             if self._compare(current, self._best):
+                self.improved = True
+                self.reference = None
                 self._step = info.step
                 self._best = current
             for callback in self.callbacks:
                 callback.on_best(info, self)
+
+
+@dataclass(slots=True)
+class _BestLogger:
+    """Record a monitored value in the active run."""
+
+    logger: "Logger"
+
+    def on_best(self, info: BaseInfo[Any], best: BestCriterion[Any]) -> None:
+        """Report the best value through this epoch."""
+        self.logger.log_metric(f"best_{best.target}", best.value, step=info.epoch)
 
 
 def _format_criteria(info: BaseInfo) -> str:

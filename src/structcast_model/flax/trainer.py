@@ -1,10 +1,10 @@
 """Trainer helpers for Flax models."""
 
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import jax
 import jax.numpy as jnp
@@ -24,8 +24,10 @@ from structcast_model.base_trainer import (
     get_dataset_size,
 )
 from structcast_model.builders.schema import TensorSpec, TensorSpecTree
+from structcast_model.checkpoints import loading, saving
 from structcast_model.flax.distributed import FlaxDistributedStrategy
 from structcast_model.loggers.base import Logger
+from structcast_model.loggers.state_backends import load_checkpoint, save_checkpoint
 from structcast_model.utils.base import resolve_input_shapes, resolve_tensor_initializer
 
 _logger = getLogger(__name__)
@@ -237,57 +239,7 @@ class FlaxTrainer(BaseTrainer[nnx.Module]):
 
 @dataclass(kw_only=True, slots=True)
 class FlaxBestCriterion(BestCriterion[nnx.Module]):
-    """A callback tracking the best value of a criterion during training or validation for Flax models.
-
-    The twin of `structcast_model.torch.trainer.TorchBestCriterion`, duplicated rather than shared
-    because importing either module imports its framework.
-    """
-
-    @classmethod
-    def from_criteria(
-        cls,
-        higher_criteria: Sequence[str],
-        lower_criteria: Sequence[str],
-        save_criteria: Collection[str],
-        logger: Logger,
-        strategy: FlaxDistributedStrategy,
-    ) -> list[Self]:
-        """Build one monitor per criterion, each logging its best value through *logger*.
-
-        Criteria named in *save_criteria* also save the model states that reached the best value,
-        produced through *strategy*.
-        """
-        monitors: list[Self] = []
-        for target in higher_criteria:
-            best = cls(target=target, mode="max")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        for target in lower_criteria:
-            best = cls(target=target, mode="min")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        return monitors
-
-
-@dataclass(kw_only=True, slots=True)
-class _BestLogger:
-    """Log the best value of a criterion, and save the models that reached it when asked to."""
-
-    logger: Logger
-    """The logger the best values and model states are written through."""
-
-    save: bool
-    """Whether to also save the model states that reached the best value."""
-
-    strategy: FlaxDistributedStrategy
-    """The strategy producing the model states to save."""
-
-    def on_best(self, info: BaseInfo[nnx.Module], best: BestCriterion[nnx.Module]) -> None:
-        """Log the best value, and save the states of the info's models when this epoch reached it."""
-        name = f"best_{best.target}"
-        self.logger.log_metric(name, best.value, step=info.epoch)
-        if self.save and info.step == best.step:
-            self.logger.log_state_dict(self.strategy.state_dict(dict(info.models))["models"], name)
+    """Track the best training or validation criterion for Flax models."""
 
 
 @dataclass(kw_only=True, slots=True)
@@ -307,6 +259,9 @@ class FlaxTrainingStateSaver:
     strategy: FlaxDistributedStrategy
     """The strategy producing the model and optimizer states to save."""
 
+    bests: Sequence[BestCriterion[Any]] = ()
+    """Monitors already updated at this epoch boundary."""
+
     extra_meta: Mapping[str, Any] = field(default_factory=dict)
     """Run facts the loop does not know, recorded next to the counters: seed, configuration and
     optimizer hashes, which the resume path compares against the rebuilt configuration."""
@@ -314,14 +269,15 @@ class FlaxTrainingStateSaver:
     def on_epoch_end(self, info: BaseInfo[nnx.Module]) -> None:
         """Save the full training state of the finished epoch, so a run can be resumed from it."""
         learner = cast("FlaxTrainer", info).learner
-        states = self.strategy.state_dict(dict(info.models), learner.optimizers, learner.optimizer_models)
+        states = self.strategy.checkpoint_state(dict(info.models), learner.optimizers)
         states.setdefault("optimizers", {})
         states["grad_scalers"] = {
             name: {"scale": float(scale.scale), "fin_steps": int(scale.fin_steps)}
             for name, scale in getattr(learner, "grad_scalers", {}).items()
         }
         states["meta"] = {"epoch": info.epoch, "step": info.step, "update": info.update, **dict(self.extra_meta)}
-        self.logger.log_state_dict(states, "training_state")
+        with saving(self.logger, self.bests) as directory:
+            save_checkpoint(directory, states, orbax=True)
 
 
 def restore_training_state(
@@ -335,6 +291,7 @@ def restore_training_state(
     optimizer_hashes: Mapping[str, str] | None = None,
     config_hash: str | None = None,
     is_main: bool = True,
+    bests: Sequence[BestCriterion[Any]] = (),
 ) -> int:
     """Load the resumed state into the models, optimizers and loss scales, and return the epoch to continue at.
 
@@ -354,24 +311,28 @@ def restore_training_state(
         optimizer_hashes (Mapping[str, str] | None): Hashes of the rebuilt optimizer patterns, by segment.
         config_hash (str | None): Digest of what this run trains, compared with the saved one.
         is_main (bool): Whether this process logs the override message.
+        bests: Restore these monitors before the first resumed epoch.
 
     Returns:
         int: The epoch to continue at: the saved one plus one.
     """
-    state = strategy.load_state_dict(
-        models, learner.optimizers, learner.optimizer_models, logger.fetch_training_state(resume)
-    )
-    for name, scale in getattr(learner, "grad_scalers", {}).items():
-        if saved := state.get("grad_scalers", {}).get(name):
-            setattr(
-                learner,
-                name,
-                scale.replace(
-                    fin_steps=jnp.asarray(saved["fin_steps"], jnp.int32),
-                    scale=jnp.asarray(saved["scale"], jnp.float32),
-                ),
+    with loading(logger, resume, bests) as directory:
+        saved_state = load_checkpoint(directory, strategy.checkpoint_state(models, learner.optimizers))
+        meta = saved_state["meta"]
+        epoch, steps, updates = int(meta["epoch"]), int(meta["step"]), int(meta["update"])
+        scales = {}
+        for name, scale in getattr(learner, "grad_scalers", {}).items():
+            saved = saved_state["grad_scalers"].get(name)
+            if saved is None:
+                raise ValueError(f"Checkpoint has no loss scale for {name!r}.")
+            scales[name] = scale.replace(
+                fin_steps=jnp.asarray(int(saved["fin_steps"]), jnp.int32),
+                scale=jnp.asarray(float(saved["scale"]), jnp.float32),
             )
-    meta = state["meta"]
+        strategy.load_state_dict(models, learner.optimizers, learner.optimizer_models, saved_state)
+        for name, restored in scales.items():
+            setattr(learner, name, restored)
+        learner.restore_counters(steps, updates)
     saved_hashes = meta.get("optimizer_hashes", {})
     for segment, digest in (optimizer_hashes or {}).items():
         if segment in saved_hashes and saved_hashes[segment] != digest:
@@ -385,8 +346,7 @@ def restore_training_state(
             "The state was saved from a different model, learner or shape configuration: the arrays it holds "
             "are restored into whatever the current one built, wherever the two still line up."
         )
-    learner.restore_counters(int(meta["step"]), int(meta["update"]))
-    resumed_epoch = int(meta["epoch"]) + 1
+    resumed_epoch = epoch + 1
     if start_epoch != 1 and is_main:
         _logger.info("Ignoring --start-epoch %s: the resumed state continues at epoch %s.", start_epoch, resumed_epoch)
     return resumed_epoch

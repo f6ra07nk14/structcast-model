@@ -8,6 +8,7 @@ from typing import Any
 import mlflow
 import pytest
 
+from structcast_model.checkpoints import loading, saving
 from structcast_model.loggers.base import Logger
 from structcast_model.loggers.mlflow import MLflowLogger
 from structcast_model.loggers.state_backends import FlaxStateBackend
@@ -106,3 +107,20 @@ def test_mlflow_logger_rejects_a_reference_it_cannot_resolve(tmp_path: Path, ref
 def test_mlflow_logger_satisfies_the_logger_protocol() -> None:
     """The CLI picks a backend by name, so a member missing from one of them breaks that choice."""
     assert isinstance(MLflowLogger(experiment="phase-two"), Logger)
+
+
+def test_mlflow_checkpoint_keeps_shards_across_runs(mlflow_store: Any, tmp_path: Path) -> None:
+    """Verify that a checkpoint can carry a complete directory of shards."""
+    with MLflowLogger(experiment="source") as source, saving(source, []) as directory:
+        run_id = mlflow_store.active_run().info.run_id
+        (directory / "weights").mkdir()
+        (directory / "weights/.metadata").write_bytes(b"index")
+        (directory / "weights/part").write_bytes(b"shard")
+    (checkpoint,) = mlflow_store.MlflowClient().list_artifacts(run_id)
+    with (
+        MLflowLogger(experiment="destination") as destination,
+        loading(destination, f"runs:/{run_id}/{checkpoint.path}", []) as downloaded,
+    ):
+        assert (downloaded / "weights/.metadata").read_bytes() == b"index"
+        assert (downloaded / "weights/part").read_bytes() == b"shard"
+    assert not downloaded.exists()

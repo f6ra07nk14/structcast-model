@@ -170,10 +170,8 @@ class RuleModelParallel(keras.distribution.ModelParallel):
 class KerasDistributedStrategy:
     """Strategy owning how a Keras run spreads over its devices, on whichever backend it runs.
 
-    The surface is the torch `DistributedStrategy` one, minus `grad_scaler_creator`: Keras loss
-    scaling lives inside the optimizer (`keras.optimizers.LossScaleOptimizer`), so no Keras learner
-    ever asks a strategy for a scaler. Two calls are ordered around the learner, and neither can be
-    merged into the other: :meth:`wrap` runs before it is built, since the learner captures the
+    Keras handles loss scaling inside the optimizer (`keras.optimizers.LossScaleOptimizer`).
+    :meth:`wrap` runs before the learner is built, since the learner captures the
     model objects and its optimizers are built against their variables, and :meth:`wrap_steps` runs
     after, since it rewires the steps the learner built in its constructor.
     """
@@ -281,8 +279,7 @@ class KerasDistributedStrategy:
     def data_rank(self) -> int:
         """Which slice of the dataset this process must consume: its rank.
 
-        The same as :attr:`rank`, and a separate member because the `DistributedStrategy` protocol
-        asks for it: the model axis of the `tp` preset lives inside one process, so
+        The model axis of the `tp` preset lives inside one process, so
         no Keras run ever has ranks that must share a slice.
         """
         return self._rank
@@ -472,13 +469,22 @@ class KerasDistributedStrategy:
             placed[key] = self._place(tensor, shape)
         return placed
 
+    @property
+    def sharded(self) -> bool:
+        """Whether native JAX layouts should be preserved during checkpointing."""
+        return self.preset in ("fsdp", "tp")
+
     def state_dict(
         self,
         models: Mapping[str, keras.Model],
         optimizers: Mapping[str, keras.optimizers.Optimizer] | None = None,
         optimizer_models: Mapping[str, list[str]] | None = None,
+        *,
+        native: bool = False,
     ) -> dict[str, Any]:
-        """Produce `{"models": ..., "optimizers": ...}` in host memory, keyed by model and optimizer name.
+        """Read model and optimizer states to host memory, or keep native JAX arrays for Orbax.
+
+        On TensorFlow, only replica-local differences need additional storage for resume.
 
         *optimizer_models* is accepted for protocol compatibility and unused: a Keras state is keyed
         by `variable.path`, which already says which model a variable belongs to.
@@ -492,7 +498,9 @@ class KerasDistributedStrategy:
                 "addressable here, so the state would be read from the shards this process happens to hold."
             )
         self._sync_statistics(models)
-        return collect_state_dict(models, optimizers)
+        return collect_state_dict(
+            models, optimizers, native=native, replica_count=self.replicas if self._mirrored is not None else 1
+        )
 
     def load_state_dict(
         self,
@@ -503,17 +511,17 @@ class KerasDistributedStrategy:
     ) -> dict[str, Any]:
         """Load a state produced by :meth:`state_dict` into the live models and optimizers.
 
-        Returns the state itself, so the caller reads its non-array parts (`meta`, `grad_scalers`).
-        The saved arrays are host numpy and the live variables carry the placement this strategy gave
-        them, so a state saved on four devices lands on however many this run has: assigning a Keras
-        variable re-applies its own layout on JAX, and copies in place on torch, which is what keeps
-        a `DistributedDataParallel` wrapper pointing at the parameters it was built over.
+        The caller can read metadata from the returned state. The live variables determine JAX
+        placement. Torch copies values in place so DDP retains its parameter references. Mirrored
+        TensorFlow variables retain each replica's local statistics on the saved topology.
 
         Raises:
-            ValueError: if no state was given.
+            ValueError: If the state is missing or the TensorFlow replica count differs.
         """
         if state is None:
             raise ValueError("A training state is required to resume from.")
+        if state.get("replica_count", 1) != (self.replicas if self._mirrored is not None else 1):
+            raise ValueError("Restoring TensorFlow replica-local state requires the saved replica count.")
         apply_state_dict(models, optimizers, state)
         return state
 

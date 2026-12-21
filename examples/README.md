@@ -67,14 +67,13 @@ plain YAML values.
 protocol — nothing is subclassed, nothing is registered:
 
 - **`models`** — the models by name. Every callback reads them from `info.models`.
-- **`steps` / `updates` / `has_updated`** — the training counters the learner owns
-  (`docs/adr/0018`): completed steps, completed optimizer applies, and whether the step that just
+- **`steps` / `updates` / `has_updated`** — the training counters the learner owns: completed steps, completed optimizer applies, and whether the step that just
   ran applied the optimizers. Here all three advance together — one step, one update; a learner
   accumulating gradients over N batches reports `has_updated` only after every N-th step, and the
   trainer fires `on_update` that often. `restore_counters(steps, updates)` seeds them when a run
   resumes from a checkpoint.
 - **`flow_functions`** — the compile units, by attribute name: `{"_flow_optimizer": self._flow_optimizer}`.
-  `torch.compile` is applied to the flows, never to the step (`docs/adr/0004`), so `scm torch train
+  `torch.compile` is applied to the flows, never to the step, so `scm torch train
   --compile` rebinds every name listed here with the compiled wrapper —
   `setattr(learner, name, torch.compile(...))`. That is why `_flow_optimizer` is a closure bound as
   an attribute in `__init__` and why both steps call it back through `self`: a step calling the
@@ -274,11 +273,11 @@ length the model cannot run — `max_seq_len` only sizes the `INPUT_SHAPES` dumm
 
 ```bash
 # 1. The model: -p "DEFAULT: {size: small}" picks the larger preset, and the vocabulary and the
-#    sequence length are parameters of the size group, e.g. -p "tiny: {vocab_size: 100}".
+#    sequence length are shared parameters, e.g. -p "SHARED: {vocab_size: 100}".
 scm torch create model cfg/torch/models/SmallLanguageModel.yaml -o model.py
 
 # 2. The learner: next-token cross entropy over the flattened logits and targets, with a native
-#    torch.optim.AdamW -- FSDP2's checkpoint path refuses scheduler proxies like AdamWWithCosine
+#    torch.optim.AdamW -- optimizer state is stored by parameter name
 scm torch create learner cfg/torch/learners/SmallLanguageModel.yaml -o learner.py
 ```
 
@@ -286,7 +285,7 @@ scm torch create learner cfg/torch/learners/SmallLanguageModel.yaml -o learner.p
 into `data/tinyshakespeare.txt` (`data_path` reads a local file instead) and yields
 `{"tokens": ..., "targets": ...}` blocks, the second being the first shifted by one character. Its
 65 characters are the default `vocab_size` of the model configuration; a different corpus needs
-`-p "tiny: {vocab_size: ...}"` when creating the model. `TinyShakespeareLoader` batches the items
+`-p "SHARED: {vocab_size: ...}"` when creating the model. `TinyShakespeareLoader` batches the items
 -- owning the move onto each rank's device and the sharding across ranks, since the training loop
 deliberately does neither -- and collation keeps the keys, which is how they reach the learner as
 keyword arguments:
@@ -343,10 +342,10 @@ uv run python examples/flax/simple_training.py
 
 `SimpleLearner` there implements the same `Learner` protocol, but its `flow_functions` are the two
 **steps**, not a flow inside them: `nnx.jit` owns the state transfer, so the optimizer apply belongs
-inside the traced region, where `torch.compile` wants it outside (`docs/adr/0004`). The signature is
+inside the traced region, where `torch.compile` wants it outside. The signature is
 the donation contract — `_training_step(model, optimizer, *, x, y, **kwargs)`, every model and
 optimizer positional-or-keyword and the batch keyword-only — and `scm flax train --compile` reads
-`donate_argnames` straight off it (`docs/adr/0019`). A hand-written learner opts into donation by
+`donate_argnames` straight off it. A hand-written learner opts into donation by
 writing that signature and nothing else. There is no `on_epoch_end`: the schedule is an optax
 schedule counting updates, and `optax.inject_hyperparams` is what keeps its current value readable
 for `Printer`.
@@ -448,7 +447,7 @@ command states it rather than inheriting `~/.keras/keras.json`.
 - **The backend adapter owns the mechanics.** `select_backend_adapter()` returns the adapter of the
   active backend, `prepare` builds the optimizer against the segment's variables, and
   `build_train_step` / `build_inference_step` return the steps. `prepare` has to run first:
-  JAX refuses an unbuilt optimizer inside the step it threads, and above all inside a jitted one (`docs/adr/0016`).
+  JAX refuses an unbuilt optimizer inside the step it threads, and above all inside a jitted one.
 - **The compile stage is the adapter's.** `flow_functions` names the two steps rather than a flow
   the CLI would wrap: whether they are compiled is the adapter's doing, from the `compile_kw` that
   `scm keras train --compile` leaves on it before the learner is built — `tf.function` or `jax.jit`,
@@ -456,7 +455,7 @@ command states it rather than inheriting `~/.keras/keras.json`.
   a step.
 - **The counters are read, not incremented.** `training_step` counts itself and then reads the
   optimizer's `iterations` back, so an accumulation window or a float16 loss-scale skip reports
-  `has_updated is False` truthfully, without a line of the learner changing (`docs/adr/0019`).
+  `has_updated is False` truthfully, without a line of the learner changing.
 
 Gradient clipping, weight decay, the learning-rate schedule and gradient accumulation are all
 keywords of the Keras optimizer, which is why the Keras learner schema has no `CLIP` field and no

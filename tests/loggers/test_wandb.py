@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import wandb
 
+from structcast_model.checkpoints import saving
 from structcast_model.loggers.base import Logger
 from structcast_model.loggers.state_backends import FlaxStateBackend
 from structcast_model.loggers.wandb import WandbLogger
@@ -100,3 +101,23 @@ def test_wandb_logger_rejects_a_reference_it_cannot_resolve(tmp_path: Path, refe
 def test_wandb_logger_satisfies_the_logger_protocol() -> None:
     """The CLI picks a backend by name, so a member missing from one of them breaks that choice."""
     assert isinstance(WandbLogger(experiment="phase-two"), Logger)
+
+
+def test_offline_checkpoint_includes_manifest_and_shards(wandb_offline: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify that a checkpoint can carry a complete directory of shards."""
+    with WandbLogger(experiment="checkpoints") as logger:
+        entries = set()
+        run = wandb_offline.run
+        publish = run.log_artifact
+
+        def capture(artifact: Any) -> Any:
+            entries.update(artifact.manifest.entries)
+            return publish(artifact)
+
+        monkeypatch.setattr(run, "log_artifact", capture)
+        with saving(logger, []) as directory:
+            (directory / "weights").mkdir()
+            (directory / "weights/.metadata").write_bytes(b"index")
+            (directory / "weights/part").write_bytes(b"shard")
+        assert not directory.exists()
+        assert entries == {"manifest.json", "weights/.metadata", "weights/part"}

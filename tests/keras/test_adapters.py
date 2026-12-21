@@ -3,7 +3,7 @@
 Every test here runs on whichever backend `KERAS_BACKEND` selects (the conftest defaults it to
 tensorflow), because the whole point of the adapters is that one learner behaves the same on all
 three. Each test encodes one silent failure: a training path whose dominant failure mode is a no-op
-rather than an exception is what `docs/adr/0016` rejected the alternatives for.
+can leave weights unchanged without raising an exception.
 
 The loss-decrease assertions all reuse one fixed batch. A moving batch hides a dead optimizer: the
 loss wanders on its own and a step that updates nothing still produces a plausible-looking curve.

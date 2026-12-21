@@ -2,8 +2,10 @@
 
 from collections import OrderedDict
 from collections.abc import Callable
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -194,6 +196,17 @@ class _ProxyOptimizer:
         self.state = dict(state)
 
 
+def test_dcp_rejects_an_unpaired_optimizer_before_losing_its_moments() -> None:
+    """DCP needs target state for every parameter before loading a fresh AdamW optimizer."""
+    strategy = SingleDeviceStrategy(device="cpu")
+    models = _linear_models()
+    optimizer = torch.optim.AdamW(models["model"].parameters())
+    with pytest.raises(ValueError, match="optimizer_models"):
+        strategy.state_dict(models, {"opt": optimizer}, {}, sharded=True)
+    with pytest.raises(ValueError, match="torch.optim.Optimizer"):
+        strategy.state_dict(models, {"opt": _ProxyOptimizer()}, {"opt": ["model"]}, sharded=True)
+
+
 def test_single_device_round_trips_proxy_optimizers_through_their_own_state() -> None:
     """Optimizer proxies merge scheduler state that DCP would reject and drop; it must survive."""
     strategy = SingleDeviceStrategy(device="cpu")
@@ -236,7 +249,7 @@ def test_single_device_refuses_index_keyed_optimizer_state(
 
     The name-keyed load path cannot resolve positions, and today it fails differently per optimizer:
     SGD momentum is silently discarded, so the run resumes with fresh moments, while Adam dies with an
-    opaque ``KeyError: 'state.0.step'``. Both must become one explicit refusal (ADR-0008).
+    opaque ``KeyError: 'state.0.step'``. Both must become one explicit refusal.
     """
     strategy = SingleDeviceStrategy(device="cpu")
     models = _linear_models()
@@ -428,7 +441,7 @@ def test_fsdp2_strategy_refuses_index_keyed_optimizer_state(single_process_gloo:
     """The shared refusal must reach FSDP2, where a positional load would corrupt sharded state silently.
 
     Today an index-keyed state passes torch's int-key passthrough and installs unsharded tensors
-    beside DTensor parameters without an error (ADR-0008) — the worst of the silent outcomes, so the
+    beside DTensor parameters without an error — the worst of the silent outcomes, so the
     mixin guard must fire here and not be shadowed by FSDP2's own overrides.
     """
     pytest.importorskip("torch.distributed.fsdp")
@@ -599,7 +612,7 @@ def _is_compiled(module: object) -> bool:
 
 
 def test_fsdp2_compile_compiles_the_matched_blocks_and_not_the_root() -> None:
-    """Compile units follow the shard boundaries: a root graph buries the per-block hooks (ADR-0004)."""
+    """Compile units follow the shard boundaries: a root graph buries the per-block hooks."""
     pytest.importorskip("torch.distributed.fsdp")
     strategy = FullyShardedDataParallelStrategy(device="cpu", shard_modules=["block?"])
     model = _block_models()["model"]
@@ -1251,3 +1264,50 @@ def test_single_device_wrap_never_converts_batch_norm() -> None:
     wrapped = SingleDeviceStrategy(device="cuda:0").wrap(models)
     assert wrapped is models
     assert type(models["model"].get_submodule("body.1")) is torch.nn.BatchNorm2d
+
+
+def test_conversion_preserves_batchnorm_aliases_across_models() -> None:
+    """Shared statistics must still belong to a single layer after conversion."""
+    layer = torch.nn.BatchNorm2d(4)
+    first, second = torch.nn.Sequential(layer, layer), torch.nn.Sequential(layer)
+    converted = distributed._convert_sync_batchnorm(OrderedDict(a=first, b=second, c=layer), "cuda")
+    assert isinstance(converted["c"], torch.nn.SyncBatchNorm)
+    assert first[0] is first[1] is second[0] is converted["c"]
+
+
+def test_meta_preparation_rejects_uninitialized_buffers(single_process_gloo: None) -> None:
+    """A reset that misses an extra buffer leaves undefined memory after to_empty."""
+    strategy = FullyShardedDataParallelStrategy(device="cpu")
+    with torch.device("meta"):
+        model = torch.nn.LayerNorm(4)
+        model.register_buffer("constant", torch.ones(4), persistent=False)
+    with pytest.raises(ValueError, match="constant"):
+        strategy.prepare({"model": model}, {})
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_fsdp2_scheduler_resumes_native_moments_and_next_update(single_process_gloo: None, sharded: bool) -> None:
+    """A wrapper must advance the same AdamW moments and schedule after restoration."""
+    strategy = FullyShardedDataParallelStrategy(device="cpu")
+
+    def build() -> tuple[Any, Any]:
+        models = strategy.wrap(_linear_models())
+        optimizer = torch.optim.AdamW(models["model"].parameters(), lr=0.1)
+        return models, SimpleNamespace(optimizer=optimizer, scheduler=torch.optim.lr_scheduler.StepLR(optimizer, 1))
+
+    def step(models: Any, proxy: Any) -> None:
+        proxy.optimizer.zero_grad()
+        models["model"](torch.ones(2, 4)).square().mean().backward()
+        proxy.optimizer.step()
+        proxy.scheduler.step()
+
+    live, proxy = build()
+    step(live, proxy)
+    pairing = {"opt": ["model"]}
+    state = strategy.state_dict(live, {"opt": proxy}, pairing, sharded=sharded)
+    fresh, clone = build()
+    strategy.load_state_dict(fresh, {"opt": clone}, pairing, deepcopy(state), shared=True, sharded=sharded)
+    assert proxy.scheduler.state_dict() == clone.scheduler.state_dict()
+    step(live, proxy)
+    step(fresh, clone)
+    torch.testing.assert_close(strategy.state_dict(live), strategy.state_dict(fresh), rtol=0, atol=0)

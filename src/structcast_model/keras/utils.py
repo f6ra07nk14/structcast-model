@@ -1,6 +1,6 @@
 """Shared Keras device and training-state helpers."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -33,9 +33,13 @@ def get_keras_device(device: str | None = None) -> str:
 
 
 def collect_state_dict(
-    models: Mapping[str, keras.Model], optimizers: Mapping[str, keras.optimizers.Optimizer] | None = None
+    models: Mapping[str, keras.Model],
+    optimizers: Mapping[str, keras.optimizers.Optimizer] | None = None,
+    *,
+    native: bool = False,
+    replica_count: int = 1,
 ) -> dict[str, Any]:
-    """Read every model and optimizer variable back to host numpy, keyed by its Keras path.
+    """Read model and optimizer variables by Keras path, retaining native JAX arrays on request.
 
     Each named model and optimizer becomes a tree nesting its variables under the segments of
     `variable.path`, so a state is restored by assigning the matching paths back. It is not what
@@ -49,16 +53,39 @@ def collect_state_dict(
     collection here and nowhere else.
 
     Args:
+        native: Retain the JAX arrays and their layouts for Orbax.
+        replica_count: Number of TensorFlow replicas whose divergent values must survive resume.
         models (Mapping[str, keras.Model]): The models to read, by name.
         optimizers (Mapping[str, keras.optimizers.Optimizer] | None): The optimizers to read, by name.
 
     Returns:
-        dict[str, Any]: The `models` and `optimizers` halves of a training-state payload.
+        dict[str, Any]: The models and optimizers with any replica-local overrides.
     """
-    return {
-        "models": {name: _variable_tree(model.variables) for name, model in models.items()},
-        "optimizers": {name: _variable_tree(optimizer.variables) for name, optimizer in (optimizers or {}).items()},
-    }
+    state: dict[str, Any] = {"models": {}, "optimizers": {}}
+    if replica_count > 1:
+        state["replica_count"] = replica_count
+    for kind, group in (("models", models), ("optimizers", optimizers or {})):
+        for name, holder in group.items():
+            state[kind][name] = {}
+            for variable in holder.variables:
+                value = variable.value
+                raw = value.read_value() if hasattr(value, "read_value") else value
+                primary = raw if native else np.asarray(keras.ops.convert_to_numpy(raw))
+                path = [kind, name, *variable.path.split("/")]
+                _store(state, path, primary)
+                if replica_count > 1:
+                    for index, replica in enumerate(getattr(value, "values", ())[1:], start=1):
+                        local = replica.numpy()
+                        if not np.array_equal(local, primary):
+                            _store(state, ["replicas", str(index), *path], local)
+    return state
+
+
+def _store(tree: dict[str, Any], path: list[str], value: Any) -> None:
+    """Nest one array under the segments of its variable path."""
+    for part in path[:-1]:
+        tree = tree.setdefault(part, {})
+    tree[path[-1]] = value
 
 
 def apply_state_dict(
@@ -81,6 +108,7 @@ def apply_state_dict(
     Raises:
         ValueError: If the state holds no entry for a live model, optimizer or variable.
     """
+    assignments = []
     for kind, live in (("model", models), ("optimizer", optimizers)):
         saved = states.get(f"{kind}s", {})
         for name, holder in live.items():
@@ -89,39 +117,29 @@ def apply_state_dict(
                     f'The training state carries no {kind} named "{name}", only {sorted(saved)}: it was saved '
                     "from a different configuration."
                 )
-            _assign_variable_tree(holder.variables, saved[name], f'{kind} "{name}"')
-
-
-def _assign_variable_tree(variables: Iterable[keras.Variable], tree: Mapping[str, Any], owner: str) -> None:
-    """Assign each variable the value nested under the segments of its path.
-
-    Raises:
-        ValueError: If the tree holds no value for one of the variables.
-    """
-    for variable in variables:
-        branch: Any = tree
-        for part in variable.path.split("/"):
-            if not isinstance(branch, Mapping) or part not in branch:
-                raise ValueError(
-                    f'The training state holds no value for {owner} variable "{variable.path}": it was saved '
-                    "from a different configuration."
-                )
-            branch = branch[part]
-        variable.assign(branch)
-
-
-def _variable_tree(variables: Iterable[keras.Variable]) -> dict[str, Any]:
-    """Nest the host-side value of each variable under the segments of its path."""
-    tree: dict[str, Any] = {}
-    for variable in variables:
-        *parents, leaf = variable.path.split("/")
-        branch = tree
-        for part in parents:
-            branch = branch.setdefault(part, {})
-        value = variable.value
-        raw = value.read_value() if hasattr(value, "read_value") else value
-        branch[leaf] = np.asarray(keras.ops.convert_to_numpy(raw))
-    return tree
+            for variable in holder.variables:
+                branch: Any = saved[name]
+                for part in variable.path.split("/"):
+                    if not isinstance(branch, Mapping) or part not in branch:
+                        raise ValueError(
+                            f'The training state holds no value for {kind} "{name}" variable "{variable.path}".'
+                        )
+                    branch = branch[part]
+                assignments.append((variable, branch))
+                replicas = getattr(variable.value, "values", ())
+                for replica, values in states.get("replicas", {}).items():
+                    local = values.get(f"{kind}s", {}).get(name, {})
+                    for part in variable.path.split("/"):
+                        if part not in local:
+                            break
+                        local = local[part]
+                    else:
+                        assignments.append((replicas[int(replica)], local))
+    for target, value in assignments:
+        if tuple(target.shape) != np.shape(value) or keras.backend.standardize_dtype(target.dtype) != str(value.dtype):
+            raise ValueError(f"Checkpoint shape or dtype differs for variable {target.name!r}.")
+    for target, value in assignments:
+        target.assign(value)
 
 
 __all__ = ["apply_state_dict", "collect_state_dict", "get_keras_device"]

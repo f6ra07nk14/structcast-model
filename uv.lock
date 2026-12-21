@@ -6474,7 +6474,7 @@ wheels = [
 
 [[package]]
 name = "structcast"
-version = "2.1.0"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jinja2" },
@@ -6483,7 +6483,7 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e7/25/7230245e945fa41605fc4527b76a43e588654e969ad503859e7eaa20cf76/structcast-2.1.0-py3-none-any.whl", hash = "sha256:e5122d7e8af5f9223476722013878a1a6a6becfa8e01ca31c294f08811f8b9cd", size = 41459, upload-time = "2026-08-16T16:23:08.628Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/a6/986f7176b55ad7281c3174cb1c5a1e1d17ae26c8f9642f32a39617582719/structcast-3.0.0-py3-none-any.whl", hash = "sha256:1dcffab664ba37625962a3ee150c623a7476a7bfcca31efc2ff53351f348d8fc", size = 44620, upload-time = "2026-12-18T10:17:17.943Z" },
 ]
 
 [[package]]
@@ -6710,7 +6710,7 @@ requires-dist = [
     { name = "ptflops", marker = "extra == 'ptflops'", specifier = ">=0.7.5" },
     { name = "pydantic", specifier = ">=2.12.5" },
     { name = "ruamel-yaml", extras = ["jinja2"], specifier = ">=0.19.1" },
-    { name = "structcast", specifier = ">=2.1.0" },
+    { name = "structcast", specifier = ">=3.0.0" },
     { name = "structcast-model", extras = ["jax-cpu"], marker = "extra == 'all-cpu'" },
     { name = "structcast-model", extras = ["jax-cpu"], marker = "extra == 'keras-jax-cpu'" },
     { name = "structcast-model", extras = ["jax-cu12"], marker = "extra == 'all-cuda'" },

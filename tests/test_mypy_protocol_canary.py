@@ -12,7 +12,7 @@ silent `Any` degradation looks like. The conforming control in the same snippet 
 honest: if the snippet ever stops type-checking for an unrelated reason, the extra error breaks the
 "exactly one error" assertion instead of letting the canary rot into a green no-op.
 
-See docs/adr/0007-mypy-tests-resolve-src-with-tripwires.md.
+
 """
 
 from pathlib import Path

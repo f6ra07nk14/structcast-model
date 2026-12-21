@@ -167,8 +167,8 @@ class SimpleLearner(CountingLearner):
 
     @property
     def optimizer_models(self) -> dict[str, list[str]]:
-        """Declare no pairing; these runs do not exercise sharded optimizer state."""
-        return {}
+        """Pair the optimizer with the one model its parameters came from."""
+        return {"optimizer": [next(iter(self._models))]}
 
     @property
     def grad_scalers(self) -> dict[str, Any]:
@@ -752,6 +752,7 @@ def _invoke_train(
     log_artifacts: list[pathlib.Path] | None = None,
     epochs: int = 2,
     resume: str | None = None,
+    dcp: bool | None = None,
     gpu_memory_fraction: float | None = None,
 ) -> None:
     """Invoke the ``train`` callback with real modules, patching only the dataset instantiation."""
@@ -778,6 +779,7 @@ def _invoke_train(
             epochs=epochs,
             start_epoch=1,
             resume=resume,
+            dcp=dcp,
             training_dataset_pattern="TRAIN_DS",
             validation_dataset_pattern="VALID_DS",
             validation_frequency=1,
@@ -811,8 +813,15 @@ def test_train_ci_mode_end_to_end(tmp_path: pathlib.Path) -> None:
     assert run.data.metrics["val_loss"] == pytest.approx(0.3)
     assert run.data.metrics["best_acc"] == pytest.approx(0.9)
     artifacts = [artifact.path for artifact in MlflowClient().list_artifacts(run.info.run_id)]
-    # The state backend writes one artifact file per state, where `mlflow.pytorch` wrote a directory.
-    assert {"training_state.pt", "best_acc.pt", "arguments.yaml", "param_groups.yaml"} <= set(artifacts)
+    assert {"arguments.yaml", "param_groups.yaml"} <= set(artifacts)
+    directories = [name for name in artifacts if name.startswith("checkpoint-")]
+    assert len(directories) == 2
+    for name in directories:
+        assert {pathlib.Path(a.path).name for a in MlflowClient().list_artifacts(run.info.run_id, name)} == {
+            "manifest.json",
+            "weights.pt",
+            "resume.pt",
+        }
 
 
 def test_train_publishes_the_strategys_data_coordinates_for_the_dataset_patterns(
@@ -821,8 +830,8 @@ def test_train_publishes_the_strategys_data_coordinates_for_the_dataset_patterns
     """A dataset is an object pattern the CLI hands nothing to, so the coordinates travel by environment.
 
     They are the strategy's, not the process's: the ranks of a tensor-parallel group share one data
-    slice, and a loader keyed on the global rank would hand each of them a different batch
-    (`docs/adr/0022`). The seed derivation reads the same coordinate.
+    slice, and a loader keyed on the global rank would hand each of them a different batch.
+    The seed derivation reads the same coordinate.
     """
     # Set, not deleted, so the teardown restores whatever the session had rather than the value the
     # run leaves behind.
@@ -837,24 +846,30 @@ def test_train_publishes_the_strategys_data_coordinates_for_the_dataset_patterns
 def test_train_resumes_from_a_saved_training_state(tmp_path: pathlib.Path) -> None:
     """--resume must continue at the epoch after the saved one, with the loop counters seeded.
 
-    The step and update counts were saved into the meta but never restored -- the pre-existing hole
-    `docs/adr/0018` closes -- so the resumed run's own saved state must count on from the first
+    The resumed run's own saved state must count on from the first
     run's six steps instead of restarting at zero.
     """
     _invoke_train(tmp_path, epochs=2)
-    (state,) = (tmp_path / "mlruns").rglob("training_state.pt")
-    _invoke_train(tmp_path, epochs=3, resume=str(state))
+    state = next(
+        p.parent
+        for p in (tmp_path / "mlruns").rglob("resume.pt")
+        if torch.load(p, weights_only=True)["meta"]["epoch"] == 2
+    )
+    original = json.loads((state / "manifest.json").read_text())
+    _invoke_train(tmp_path, epochs=3, resume=original["reference"])
     runs = mlflow.search_runs(experiment_names=["test-e2e"], output_format="list")
     assert len(runs) == 2
     resumed = max(runs, key=lambda run: run.info.start_time)
     history = MlflowClient().get_metric_history(resumed.info.run_id, "val_loss")
     assert [metric.step for metric in history] == [3]
-    resumed_state = next(
-        path for path in (tmp_path / "mlruns").rglob("training_state.pt") if resumed.info.run_id in str(path)
-    )
+    resumed_state = next(path for path in (tmp_path / "mlruns").rglob("resume.pt") if resumed.info.run_id in str(path))
     # 2 epochs of 3 batches ran before the save; the resumed epoch adds 3 more on top of them.
     meta = torch.load(resumed_state, map_location="cpu", weights_only=True)["meta"]
     assert (meta["epoch"], meta["step"], meta["update"]) == (3, 9, 9)
+    # Equal metrics leave the first run's best step and weight reference intact.
+    restored = json.loads((resumed_state.parent / "manifest.json").read_text())
+    assert restored["bests"] == original["bests"]
+    assert any(record["reference"] for record in restored["bests"])
 
 
 def test_train_resumes_the_averaged_shadow_models_the_learner_declares(tmp_path: pathlib.Path) -> None:
@@ -868,16 +883,34 @@ def test_train_resumes_the_averaged_shadow_models_the_learner_declares(tmp_path:
     """
     batches = _make_training_dataset()[:1]
     _invoke_train(tmp_path, learner_classname="AveragingLearner", epochs=1, training_data=batches)
-    (first,) = (tmp_path / "mlruns").rglob("training_state.pt")
-    saved = torch.load(first, map_location="cpu", weights_only=True)["models"]
+    (first,) = (tmp_path / "mlruns").rglob("weights.pt")
+    saved = torch.load(first, map_location="cpu", weights_only=True)
 
-    _invoke_train(tmp_path, learner_classname="AveragingLearner", epochs=2, resume=str(first), training_data=batches)
+    _invoke_train(
+        tmp_path, learner_classname="AveragingLearner", epochs=2, resume=str(first.parent), training_data=batches
+    )
 
-    path = next(p for p in (tmp_path / "mlruns").rglob("training_state.pt") if p != first)
-    resumed = torch.load(path, map_location="cpu", weights_only=True)["models"]
-    assert int(resumed["ema_model"]["n_averaged"]) == 2
-    expected = torch.lerp(saved["ema_model"]["module.fc.weight"], resumed["model"]["fc.weight"], 0.5)
-    assert torch.equal(resumed["ema_model"]["module.fc.weight"], expected)
+    path = next(p for p in (tmp_path / "mlruns").rglob("weights.pt") if p != first)
+    resumed = torch.load(path, map_location="cpu", weights_only=True)
+    assert torch.load(path.parent / "resume.pt", weights_only=True)["n_averaged"]["ema_model"] == 2
+    expected = torch.lerp(saved["ema_model"]["fc.weight"], resumed["model"]["fc.weight"], 0.5)
+    assert torch.equal(resumed["ema_model"]["fc.weight"], expected)
+
+
+@pytest.mark.parametrize("dcp", [False, True])
+def test_export_loads_ema_into_plain_cpu_model(tmp_path: pathlib.Path, dcp: bool) -> None:
+    """A single process can export both formats and load the same keys into a plain model."""
+    _invoke_train(
+        tmp_path, learner_classname="AveragingLearner", epochs=1, dcp=dcp, training_data=_make_training_dataset()[:1]
+    )
+    (manifest,) = (tmp_path / "mlruns").rglob("manifest.json")
+    destination = tmp_path / "weights.pt"
+    result = CliRunner().invoke(app, ["export", str(manifest.parent), str(destination)])
+    assert result.exit_code == 0, result.exception
+    weights = torch.load(destination, map_location="cpu", weights_only=True)
+    model = SimpleModel()
+    model.load_state_dict(weights["ema_model"], strict=True)
+    torch.testing.assert_close(model.state_dict(), weights["model"])
 
 
 def _load_generated(path: pathlib.Path, name: str) -> Any:
@@ -890,26 +923,13 @@ def _load_generated(path: pathlib.Path, name: str) -> Any:
     return module
 
 
-class _StateLogger(NullLogger):
-    """Logger handing back one prepared state, standing in for a fetch from a tracking service."""
-
-    def __init__(self, state: dict[str, Any]) -> None:
-        """Remember the state to hand back."""
-        self.state = state
-
-    # `Any`, not `dict[str, Any]`: `NullLogger` fetches nothing and narrows the return to None.
-    def fetch_training_state(self, reference: str) -> Any:
-        """Return the prepared state whatever the reference is."""
-        return self.state
-
-
 def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_path: pathlib.Path) -> None:
     """Resuming must seed the generated learner's counters so the accumulation cadence continues.
 
     With `ACCUMULATE_GRADIENTS: 3` the gate lands the updates on steps 3, 6, 9, ...: after four
     steps the counts read (4, 1) and the next window closes on step 6. A resume that restored the
     weights but left the counters at zero would read (0, 0) and apply on the third step after it,
-    three steps late -- the saved-but-never-restored hole `docs/adr/0018` closes.
+    three steps late.
     """
     generated = tmp_path / "generated"
     TorchBuilder.from_path(LINEAR_CFG)()(generated / "model.py")
@@ -939,15 +959,18 @@ def test_restore_training_state_seeds_the_counters_of_a_generated_learner(tmp_pa
     states["grad_scalers"] = {}
     states["meta"] = {"epoch": 1, "step": trained.steps, "update": trained.updates}
 
+    (tmp_path / "manifest.json").write_text('{"bests": []}')
+    torch.save(states.pop("models"), tmp_path / "weights.pt")
+    torch.save(states, tmp_path / "resume.pt")
     resumed = _build(7)
     epoch = restore_training_state(
-        resume="whatever",
+        resume=str(tmp_path),
         strategy=strategy,
         models=OrderedDict(resumed.models),
         learner=resumed,
         start_epoch=1,
         is_main=True,
-        logger=_StateLogger(states),
+        logger=NullLogger(),
     )
 
     assert epoch == 2
@@ -1020,13 +1043,40 @@ class _FakeWandb:
 
     def __init__(self, run_dir: pathlib.Path) -> None:
         run_dir.mkdir(parents=True, exist_ok=True)
-        self.run = SimpleNamespace(dir=str(run_dir))
+        self.run = SimpleNamespace(
+            dir=str(run_dir),
+            entity="user",
+            project="test-e2e",
+            id="test",
+            log_artifact=self.artifacts_append,
+            offline=False,
+        )
+        self.artifacts: list[Any] = []
         self.config = SimpleNamespace(update=self._update_config)
         self.projects: list[str] = []
         self.finished = 0
         self.params: dict[str, Any] = {}
         self.metrics: list[tuple[dict[str, Any], int]] = []
         self.saved: list[str] = []
+
+    def artifacts_append(self, artifact: Any) -> Any:
+        """Record a committed checkpoint."""
+        self.artifacts.append(artifact)
+        return artifact
+
+    class Artifact:
+        """Capture the contents of a staged directory."""
+
+        def __init__(self, name: str, **kwargs: Any) -> None:
+            self.name = name
+            self.waited = False
+
+        def wait(self) -> None:
+            """Confirm that publication waits for the remote artifact."""
+            self.waited = True
+
+        def add_dir(self, directory: str) -> None:
+            self.files = {p.name for p in pathlib.Path(directory).iterdir()}
 
     def _update_config(self, params: dict[str, Any]) -> None:
         self.params.update(params)
@@ -1066,7 +1116,9 @@ def test_train_logs_the_whole_run_through_the_selected_logger(
     assert [step for _, step in fake.metrics] == [1, 1, 1, 2, 2, 2]
     assert fake.metrics[0][0]["val_loss"] == pytest.approx(0.3)
     assert (tmp_path / "wandb_run" / "arguments.yaml").exists()
-    assert (tmp_path / "wandb_run" / "training_state.pt").exists()
+    assert len(fake.artifacts) == 2
+    assert all(a.waited for a in fake.artifacts)
+    assert all(a.files == {"manifest.json", "weights.pt", "resume.pt"} for a in fake.artifacts)
 
 
 # ---------------------------------------------------------------------------
@@ -1212,7 +1264,7 @@ def test_train_distributed_ddp_end_to_end(tmp_path: pathlib.Path) -> None:
 
 
 def _failing_rank_teardown_worker(
-    rank: int, world_size: int, init_file: str, mlflow_uri: str, result_dir: str, has_abort: bool
+    rank: int, world_size: int, init_file: str, mlflow_uri: str, result_dir: str, has_abort: bool, setup: bool
 ) -> None:
     """Fail rank 0 just before `fit` and record how it tears its process group down.
 
@@ -1245,7 +1297,7 @@ def _failing_rank_teardown_worker(
     training_data = _make_training_dataset()
     deps: dict[str, Any] = {"instantiate_object": _make_instantiate_fn(training_data=training_data)}
     # Only rank 0 prints the callbacks, right before `fit`, so the other rank is already training.
-    deps["dump_yaml_to_string"] = fail_on_rank0
+    deps["_cap_gpu_memory" if setup else "dump_yaml_to_string"] = fail_on_rank0
     _CMD_GLOBALS.update(deps)
     try:
         with redirect_stderr(stderr):
@@ -1284,9 +1336,11 @@ def _failing_rank_teardown_worker(
             pathlib.Path(result_dir, "rank0.json").write_text(json.dumps({"error": str(error), "calls": calls}))
 
 
-@pytest.mark.parametrize("has_abort", [True, False], ids=["abort", "torch-before-2.6"])
+@pytest.mark.parametrize(
+    ("has_abort", "setup"), [(True, False), (False, False), (True, True)], ids=["abort", "torch-before-2.6", "setup"]
+)
 def test_train_distributed_failing_rank_prints_its_error_before_teardown(
-    tmp_path: pathlib.Path, has_abort: bool
+    tmp_path: pathlib.Path, has_abort: bool, setup: bool
 ) -> None:
     """A rank failing before `fit` prints its own traceback first, then aborts instead of draining the group.
 
@@ -1296,7 +1350,7 @@ def test_train_distributed_failing_rank_prints_its_error_before_teardown(
     """
     mp.spawn(
         _failing_rank_teardown_worker,
-        args=(2, str(tmp_path / "dist_init"), str(tmp_path / "mlruns"), str(tmp_path), has_abort),
+        args=(2, str(tmp_path / "dist_init"), str(tmp_path / "mlruns"), str(tmp_path), has_abort, setup),
         nprocs=2,
         join=True,
     )

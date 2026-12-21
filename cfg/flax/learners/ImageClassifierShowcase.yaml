@@ -2,21 +2,16 @@
 # backend turned on at once. The chain, the flow and the criteria are the base learner's, unchanged,
 # so a diff against it shows the knobs and nothing else.
 #
-#   scm flax train \
-#     --model cfg/flax/models/VisionTransformer.yaml \
-#     --learner cfg/flax/learners/ImageClassifierShowcase.yaml \
-#     -p "SHARED: {gradient_checkpointing: true}" -p "base: {dtype: bfloat16}"
+#   scm flax create learner cfg/flax/learners/ImageClassifierShowcase.yaml -o learner.py
 #
-# 1. Gradient checkpointing is a model-side field, not a learner one, so the first "-p" above turns
+# 1. Gradient checkpointing is a model-side field, not a learner one, so SHARED.gradient_checkpointing turns
 #    it on: it sets "GRADIENT_CHECKPOINTING" on the Vision Transformer's "Block" section, which then
 #    inherits "structcast_model.flax.layers.GradientCheckpointingModule" and emits its body as
 #    "_forward" (REFERENCE.md, "GRADIENT_CHECKPOINTING").
 # 2. Accumulation is the "optax.MultiSteps" below.
 # 3. Mixed precision has no learner field on this backend either: Flax carries precision on the
 #    model, as the "dtype" (compute) and "param_dtype" (storage) keywords of each "flax.nnx" layer.
-#    It is the second "-p" above that turns it on -- "base: {dtype: bfloat16}" names the selected
-#    size group, the only spelling that reaches one ("cfg/flax/models/VisionTransformer.yaml",
-#    "dtype"), and threads "dtype" onto every parameterized layer of that model and leaves
+#    Set SHARED.dtype to bfloat16 in the model and keep
 #    "param_dtype" at float32, so the weights, the gradients and the "optax" moments stay fp32 while
 #    the matmuls and the normalizations run in bf16. That is the Flax spelling of the torch
 #    "MIXED_PRECISION_TYPE: bfloat16" autocast, which is what makes the two backends' bf16 runs
@@ -45,7 +40,7 @@ OUTPUTS: [ce_loss, acc1, acc5]
 #    in (an RNG key cannot be blended). It is blended once per Update, never on an accumulation
 #    micro-step, by an eager call at the end of the host "training_step" -- a "flax.nnx.EMA"
 #    captured by the traced step raises "TraceContextError" under "nnx.jit" (REFERENCE.md, "EMA").
-#    "-p "SHARED: {ema: false}"" declares nothing and points the "INFERENCE_FLOW" back at "model".
+#    "-p "DEFAULT: {ema: false}"" declares nothing and points the "INFERENCE_FLOW" back at "model".
 #    Nothing on this backend needs that -- it is the torch twin whose FSDP2 runs refuse an average by
 #    design -- but the knob is spelled the same way on all three templates.
 _jinja_yaml_: |-

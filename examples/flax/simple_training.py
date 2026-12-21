@@ -99,7 +99,7 @@ class SimpleLearner:
     protocol -- the `models`, `optimizers`, `optimizer_models`, `flow_functions`, `learning_rates`,
     `steps`, `updates`, and `has_updated` properties plus `restore_counters`, `training_step`, and
     `inference_step` -- and it follows the conventions a generated Flax learner follows, which is
-    what lets the CLI compile and donate it (`docs/adr/0019`). Extra methods named after a lifecycle
+    what lets the CLI compile and donate it. Extra methods named after a lifecycle
     event are picked up by the trainer automatically; there is none here, because the learning-rate
     schedule below is an optax schedule counting updates rather than something an epoch hook steps.
     """
@@ -116,7 +116,7 @@ class SimpleLearner:
         self.model = model
         # `inject_hyperparams` is what makes the rate readable at run time: optax otherwise keeps a
         # constant in the update closure and a schedule's value nowhere at all. `FlaxLearnerBuilder`
-        # wraps a template's optimizer pattern in it for the same reason (`docs/adr/0013`).
+        # wraps a template's optimizer pattern in it for the same reason.
         schedule = optax.exponential_decay(learning_rate, transition_steps=BATCHES, decay_rate=decay, staircase=True)
         self.optimizer = nnx.Optimizer(
             model, tx=optax.inject_hyperparams(optax.sgd)(learning_rate=schedule), wrt=nnx.Param
@@ -176,7 +176,7 @@ class SimpleLearner:
         # The criteria both steps return. The CLI reads them off the learner to build the tracker
         # and the progress-bar rows, unless `--learner-outputs` overrides them.
         self.outputs = ["loss", "accuracy"]
-        # The learner owns the training counters: the trainer only reads them (docs/adr/0018).
+        # The learner owns the training counters: the trainer only reads them.
         self._steps = 0
         self._updates = 0
         self._has_updated = False
@@ -201,7 +201,7 @@ class SimpleLearner:
     def flow_functions(self) -> dict[str, Any]:
         """The compile units of this learner: the attributes holding its steps, by name.
 
-        Unlike the torch side, where the flow inside the step is compiled (`docs/adr/0004`), a Flax
+        Unlike the torch side, where the flow inside the step is compiled, a Flax
         run compiles the whole step: `nnx.jit` owns the state transfer, so the optimizer apply
         belongs inside the traced region. Under `--compile` the CLI walks this mapping and rebinds
         each name with the compiled wrapper, donating the state parameters of `_training_step`

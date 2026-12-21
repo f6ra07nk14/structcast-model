@@ -21,7 +21,6 @@ import pytest
 from flax import nnx
 from structcast_model.builders.flax import FlaxBuilder, FlaxLearnerBuilder
 from structcast_model.flax.distributed import MODEL_AXIS, FlaxDistributedStrategy
-from structcast_model.torch.distributed import DistributedStrategy
 from tests import FIXTURES_DIR
 
 CFG_DIR = FIXTURES_DIR / "cfg" / "flax"
@@ -182,7 +181,9 @@ print(json.dumps({
 """
 
 STATE_PRELUDE = """
-import json, pickle, sys
+import json, sys
+from pathlib import Path
+from structcast_model.loggers.state_backends import save_checkpoint, load_checkpoint
 import jax, jax.numpy as jnp, optax
 from flax import nnx
 from structcast_model.flax.distributed import FlaxDistributedStrategy
@@ -228,9 +229,8 @@ optimizer.update(model, jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param))
 model.bn(model.fc(jnp.ones((8, 1024))), use_running_average=False)
 model.dropout.rngs.key[...] = jax.random.fold_in(jax.random.key(1), 7)
 
-with open(sys.argv[1], "wb") as handle:
-    pickle.dump(FlaxDistributedStrategy(preset="fsdp", min_size=0).state_dict({"model": model},
-                                                                             {"optimizer": optimizer}), handle)
+states = FlaxDistributedStrategy(preset="fsdp", min_size=0).checkpoint_state({"model": model}, {"optimizer": optimizer})
+save_checkpoint(Path(sys.argv[1]), states, orbax=True)
 print(json.dumps(fingerprint(model, optimizer)))
 """
 )
@@ -240,8 +240,8 @@ RESTORE_SCRIPT = (
     + """
 strategy = FlaxDistributedStrategy(preset="fsdp", min_size=0)
 model, optimizer = build(2)
-with open(sys.argv[1], "rb") as handle:
-    strategy.load_state_dict({"model": model}, {"optimizer": optimizer}, None, pickle.load(handle))
+target = strategy.checkpoint_state({"model": model}, {"optimizer": optimizer})
+strategy.load_state_dict({"model": model}, {"optimizer": optimizer}, None, load_checkpoint(Path(sys.argv[1]), target))
 print(json.dumps(fingerprint(model, optimizer)))
 """
 )
@@ -317,11 +317,6 @@ print(json.dumps({
     "losses": losses,
 }))
 """
-
-
-def test_the_strategy_satisfies_the_distributed_strategy_protocol() -> None:
-    """The trainer and the checkpoint callbacks accept any strategy structurally, so this is the contract."""
-    assert isinstance(FlaxDistributedStrategy(), DistributedStrategy)
 
 
 def test_the_single_preset_builds_a_size_one_auto_mesh() -> None:
@@ -528,7 +523,7 @@ def test_the_explicit_data_axis_mode_types_the_data_axis_of_any_preset_and_fails
     `single` here, which builds no model axis at all and therefore takes no `model_axis_mode`. What
     it buys is the refusal above: the very `nnx.Embed` lookup that traces under the Auto default
     raises here, because a typed axis demands an `out_sharding` at a meeting point inside Flax's own
-    code. That is the point of the flag, and the reason it is not the default (`docs/adr/0022`).
+    code. That is the point of the flag, and the reason it is not the default.
     """
     strategy = FlaxDistributedStrategy(preset="single", device="cpu:0", data_axis_mode="explicit")
     embed = nnx.Embed(num_embeddings=8, features=4, rngs=nnx.Rngs(params=jax.random.key(0)))
@@ -835,7 +830,7 @@ def test_a_tensor_parallel_mesh_trains_to_the_losses_of_one_device(
     """A split model must compute what the whole one does, or a tensor-parallel run cannot be trusted.
 
     Splitting changes the order the products are reduced in, so the losses agree to the tolerance
-    ADR-0014 records for a mesh change rather than bitwise. The `(2, 2)` combination is the same
+    allowed for a mesh change. The `(2, 2)` combination is the same
     assertion with the fsdp rules composed behind the tensor-parallel ones.
     """
     result = _run_script(TP_SCRIPT, tmp_path, preset, model_devices, devices=4)
@@ -905,19 +900,19 @@ def _assert_same_state(saved: dict[str, Any], restored: dict[str, Any], *, devic
         # update's bias correction and learning rate, so they travel with the moments.
         assert restored[entry] == saved[entry], entry
     assert restored["typed_key"], "the dropout key came back as raw data and would break the next draw"
-    # Placement follows the live run, not the checkpoint: the state itself carries no topology.
+    # Placement follows the live run, not the checkpoint: the target overrides the saved layout.
     # The spec is the preset's either way -- how many devices it spreads over is what changed.
     assert restored["kernel_spec"] == "P('data', None)"
     assert restored["kernel_devices"] == devices
 
 
 def test_a_state_saved_on_four_devices_restores_on_one(tmp_path: Path) -> None:
-    """Checkpoints outlive the machine that wrote them, so a host-memory state must be topology-free.
+    """Checkpoints outlive the machine that wrote them, so a restore must honor the current topology.
 
     The mirror of the test below: a run that shrank its device count keeps every number, and the
     sharded arrays are gathered onto the one device that is left.
     """
-    states_path = tmp_path / "states.pkl"
+    states_path = tmp_path / "checkpoint"
     saved = _run_script(SAVE_SCRIPT, tmp_path, str(states_path), devices=4)
     assert saved["kernel_devices"] == 4
 
@@ -927,13 +922,13 @@ def test_a_state_saved_on_four_devices_restores_on_one(tmp_path: Path) -> None:
 
 
 def test_a_state_restored_on_four_devices_lands_on_the_live_run_s_sharding(tmp_path: Path) -> None:
-    """A checkpoint holds host memory and the strategy owns placement, so a restore must reshard.
+    """Orbax restores into the rebuilt model and optimizer layouts.
 
     Restoring the saved arrays as they are would leave every parameter on one device, undoing the
     memory saving the preset exists for -- and nothing downstream would notice, since the losses
     come out the same either way.
     """
-    states_path = tmp_path / "states.pkl"
+    states_path = tmp_path / "checkpoint"
     saved = _run_script(SAVE_SCRIPT, tmp_path, str(states_path), devices=1)
     assert saved["kernel_devices"] == 1
 

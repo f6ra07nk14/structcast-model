@@ -1,4 +1,4 @@
-"""Runtime tests for the `EMA` shadow models a Flax learner declares (`docs/adr/0021`).
+"""Runtime tests for the `EMA` shadow models a Flax learner declares.
 
 The generated learner is exec'd from a file and driven with real `flax.nnx` modules, compiled the
 way the CLI compiles it: the update is a deliberate host call outside the traced step, so whether it
@@ -334,3 +334,41 @@ def test_a_checkpoint_carrying_an_average_the_learner_dropped_still_resumes(tmp_
 
     assert set(plain.models) == {"model"}
     assert jnp.array_equal(_kernel(plain, "model"), _kernel(averaged, "model"))
+
+
+def test_false_ema_omits_the_shadow(tmp_path: Path) -> None:
+    """A disabled average must not allocate a second model."""
+    learner = _learner(tmp_path, _ema_raw(EMA={"model": False}))
+    assert list(learner.models) == ["model"]
+
+
+def test_missing_shadow_leaves_live_model_untouched(tmp_path: Path) -> None:
+    """A bad later entry must not overwrite earlier model weights."""
+    learner = _learner(tmp_path, _ema_raw())
+    strategy = FlaxDistributedStrategy()
+    state = strategy.state_dict(learner.models)
+    del state["models"]["ema_model"]
+    learner.training_step(x=X, y=Y)
+    trained = _kernel(learner, "model")
+    with pytest.raises(ValueError, match="ema_model"):
+        strategy.load_state_dict(learner.models, {}, None, state)
+    assert jnp.array_equal(trained, _kernel(learner, "model"))
+
+
+def test_overflow_at_window_boundary_counts_attempt_without_consuming_accumulated_gradients(tmp_path: Path) -> None:
+    """A rejected apply still advances the shadow clock and leaves the same window open."""
+    learner = _learner(
+        tmp_path,
+        _ema_raw(EMA={"model": {"decay": 0.5}}),
+        parameters={"DEFAULT": {"accumulate_gradients": 2, "mixed_precision": True}},
+    )
+    for _ in range(3):
+        learner.training_step(x=X, y=Y)
+    live, previous = _kernel(learner, "model"), _kernel(learner)
+    learner.training_step(x=X.at[0, 0].set(jnp.nan), y=Y)
+    assert learner.updates == 2
+    assert jnp.array_equal(live, _kernel(learner, "model"))
+    assert jnp.allclose(_kernel(learner), (live + previous) / 2)
+    learner.training_step(x=X, y=Y)
+    assert learner.updates == 3
+    assert not jnp.array_equal(live, _kernel(learner, "model"))
