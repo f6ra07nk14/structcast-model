@@ -1,5 +1,7 @@
 # The learner schema splits into a framework-neutral base and torch extensions
 
+> **Amendment, 2026-12-21.** Use StructCast 3 group validation with uppercase YAML keys. Overrides belong to the group declaring each key. Share input and output rendering and derive ordered assignment names from validated structures to preserve nested outputs across segments.
+
 > **Amended by ADR-0017.** `ACCUMULATE_GRADIENTS` is now torch-only, on `TorchUserDefinedLearner`;
 > the "stays in the base: portable" rationale below no longer holds.
 

@@ -1,5 +1,7 @@
 # `--compile` is graph compilation of what the command runs, on every command
 
+> **Amendment, 2026-12-21.** Create Torch shadows before compilation. Compile distributed shadow units like live units without wrapping frozen models in DDP. Single-device inference flow compilation covers shadow calls.
+
 One flag name carried four meanings. `scm torch time|train` and `scm flax time` compiled the model
 graph; `scm flax train` compiled the generated steps, did so by default, and read an extra `"none"`
 spelling of off that no other command had (14915c2, never recorded in ADR-0014); `scm keras train`

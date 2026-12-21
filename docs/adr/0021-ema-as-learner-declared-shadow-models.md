@@ -1,5 +1,7 @@
 # EMA instances are learner-declared shadow models
 
+> **Amendment, 2026-12-21.** The Torch DTensor exclusion below is superseded. Resolve lazy shapes and clone on meta before sharding. Materialize local state and run resets then explicit overrides, rejecting uncovered direct state and unsupported random initialization. Seed frozen shadows from live state with a zero count. Restore both separately. Match layouts, always reshard shadows after forward and apply native averaging to local tensors. Keep update intent unchanged. Explicit false disables Torch and Flax shadows. Keras validates with a temporary EMA swap per validation pass and saves the validated weights while retaining live state for resume.
+
 > **Amended by torch 2.13 verification: the DTensor refusal is right, its recorded reason is only
 > half of it.** "An `AveragedModel` cannot copy a DTensor-parameter module" is not what happens: a
 > `DTensor` deep-copies fine, and the two strategies fail for two different reasons. Under FSDP2 the

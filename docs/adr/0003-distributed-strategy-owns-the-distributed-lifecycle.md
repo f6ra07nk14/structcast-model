@@ -1,5 +1,7 @@
 # A distributed strategy owns the distributed lifecycle
 
+> **Amendment, 2026-12-21.** Torch strategies receive compile settings at construction. The generated learner accepts a keyword-only `__strategy__` and prepares models before binding flow closures and optimizers. Preserve shared BatchNorm aliases. Protect setup through teardown and report coordinated I/O failures before dependent collectives.
+
 > **Amended by ADR-0022.** The strategy set grows beyond the three named here (tensor-parallel and
 > the FSDP2+TP combination), and the protocol gains `data_rank`/`data_world_size` — added under
 > this ADR's own rule, for the demonstrated defect that a TP group must consume one batch and one

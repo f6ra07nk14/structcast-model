@@ -1,5 +1,7 @@
 # Checkpoints go through the DCP state-dict API; resume is an epoch-boundary loader
 
+> **Amendment, 2026-12-21.** On one node, FSDP2, TP and their combination default to DCP for weights and resume data. Single and DDP default to full files. The training flag selects the writer and the manifest selects the reader. Separate scheduler metadata from native optimizer state. Export assembles inference weights offline, excluding EMA counters.
+
 This ADR records how training state is produced, written, and loaded back, replacing the hand-rolled
 `_get_state_dict` / `_unwrap_ddp` pair and adding the resume path that never existed (nothing in the
 package ever read `training_state` back; `--start-epoch` only offset the loop counter).

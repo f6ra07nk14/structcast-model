@@ -1,5 +1,7 @@
 # Training state flows through logger state backends as single-file archives
 
+> **Amendment, 2026-12-21.** Write shared inference weights once, then complementary resume data when requested, then publish the manifest last. Record every best target, direction, value and step before saving. Save immutable source run and location references across resumes. Transfer once per host and clean completed staging only. Remote deletion cannot assume other runs have released references. Use native Orbax layouts for Flax and sharded Keras JAX, NPZ for replicated Keras. Validate restore targets first, preserve TensorFlow replica state on the same topology and restore Keras on the same backend. These rules supersede the single-file and host-only constraints below.
+
 > **Amended by ADR-0023: the Flax `grad_scalers` slot is no longer always empty.** A learner
 > whose `MIXED_PRECISION` scales its losses fills it with the two numbers each
 > `flax.training.dynamic_scale.DynamicScale` carries, `{"scale", "fin_steps"}` per segment,
