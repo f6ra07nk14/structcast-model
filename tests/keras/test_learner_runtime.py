@@ -632,11 +632,14 @@ def test_the_best_validation_score_belongs_to_the_weights_the_checkpoint_ships(t
     whose every step swapped once more would score the raw weights and rank checkpoints by a number
     belonging to weights nobody saved. The raw weights still travel in the resume data, or the next
     run would continue from the average instead of from where the optimizer left off.
+
+    Two epochs, because each validation stage has to swap the average in again: a stage that took the
+    first one's swap for its own would score the raw weights from the second epoch on.
     """
 
     class Recorder(NullLogger):
         def publish_checkpoint(self, directory: Path, reference: str) -> None:
-            copytree(directory, tmp_path / "saved")
+            copytree(directory, tmp_path / "saved", dirs_exist_ok=True)
 
     keras.backend.clear_session()
     learner_type = _averaged(tmp_path, "validated")
@@ -650,7 +653,7 @@ def test_the_best_validation_score_belongs_to_the_weights_the_checkpoint_ships(t
         tracker=KerasTracker.from_criteria(["loss"]),
         data=SimpleDataProvider(training_dataset=[BATCH] * 3, validation_dataset=[BATCH]),
         callbacks=[best, KerasTrainingStateSaver(logger=logger, strategy=strategy, bests=[best])],
-    ).fit(epochs=1)
+    ).fit(epochs=2)
     keras.backend.clear_session()
     shipped = _models(tmp_path)[0]
     resumed = learner_type(shipped)

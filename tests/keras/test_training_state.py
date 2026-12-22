@@ -368,6 +368,29 @@ def test_a_value_that_does_not_fit_its_variable_is_refused_before_anything_is_as
     np.testing.assert_array_equal(keras.ops.convert_to_numpy(kernel.value), before)
 
 
+def test_a_state_resumes_when_the_backend_stores_another_dtype_than_declared() -> None:
+    """A run must be able to resume from the checkpoint it wrote itself.
+
+    JAX stores a variable declared float64 as float32 unless x64 is enabled, so the state holds
+    float32: compared with the declaration, it would be refused only once the run needs it back. The
+    other backends store float64 as declared and must accept it just the same.
+    """
+    strategy = KerasDistributedStrategy()
+
+    def build() -> Any:
+        keras.backend.clear_session()
+        return keras.Sequential([keras.Input((4,)), keras.layers.Dense(2, dtype="float64")])
+
+    trained = build()
+    state = strategy.state_dict({"model": trained})
+    resumed = build()
+    strategy.load_state_dict({"model": resumed}, {}, None, state)
+
+    for restored, original in zip(resumed.variables, trained.variables, strict=True):
+        assert restored.dtype == "float64"
+        np.testing.assert_array_equal(keras.ops.convert_to_numpy(restored), keras.ops.convert_to_numpy(original))
+
+
 def test_missing_optimizer_leaves_live_model_untouched(make_learner: Callable[..., Any]) -> None:
     """Refusing a partial checkpoint must not partially restore the weights."""
     state = _saved_state(make_learner())

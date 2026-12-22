@@ -136,7 +136,10 @@ def apply_state_dict(
                     else:
                         assignments.append((replicas[int(replica)], local))
     for target, value in assignments:
-        if tuple(target.shape) != np.shape(value) or keras.backend.standardize_dtype(target.dtype) != str(value.dtype):
+        # The backend may store another dtype than the one a variable declares (JAX keeps float64 as float32 unless
+        # x64 is enabled), and the stored one is what the state was read from.
+        stored = target.value if isinstance(target, keras.Variable) else target
+        if tuple(target.shape) != np.shape(value) or keras.backend.standardize_dtype(stored.dtype) != str(value.dtype):
             raise ValueError(f"Checkpoint shape or dtype differs for variable {target.name!r}.")
     for target, value in assignments:
         target.assign(value)
