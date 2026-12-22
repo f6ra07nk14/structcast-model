@@ -19,7 +19,7 @@ git config --global http.sslVerify false
 # (root's config, no stored context) and
 # `docker -H unix:///var/run/docker.sock` still go through the proxy and keep
 # that 0.5 s limit.
-docker_context="cot-distillation-host"
+docker_context="docker-host"
 docker_host="unix:///var/run/docker-host.sock"
 if ! stored_host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$docker_context" 2>/dev/null)"; then
   docker context create "$docker_context" --docker "host=$docker_host" >/dev/null
