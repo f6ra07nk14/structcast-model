@@ -10,12 +10,19 @@ from collections import OrderedDict
 from collections.abc import Callable
 from datetime import timedelta
 import pathlib
+from shutil import copytree
 import traceback
+from types import SimpleNamespace
 from typing import Any
 
+from examples.torch.optimizers import OptimizerWithNativeScheduler
 import pytest
 import torch.multiprocessing as mp
+from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
+from structcast_model import checkpoints
+from structcast_model.base_trainer import SimpleDataProvider
+from structcast_model.loggers.base import NullLogger
 from structcast_model.torch.distributed import (
     DistributedDataParallelStrategy,
     FullyShardedDataParallelStrategy,
@@ -24,7 +31,7 @@ from structcast_model.torch.distributed import (
     TensorParallelStrategy,
     sync_gate,
 )
-from structcast_model.torch.trainer import TorchTracker
+from structcast_model.torch.trainer import TorchTracker, TorchTrainer, TrainingStateSaver, restore_training_state
 import torch
 import torch.distributed as dist
 
@@ -388,7 +395,7 @@ class _MLPModel(torch.nn.Module):
 
 _PLAN = [("up", "column"), ("down", "row")]
 _TP_INPUT = torch.linspace(-1.0, 1.0, 12).reshape(3, 4)
-"""The batch every rank of a tensor-parallel group must see: one model, one batch (ADR-0022)."""
+"""The batch every rank of a tensor-parallel group must see: one model, one batch."""
 
 _TP_TARGET = torch.linspace(1.0, -1.0, 12).reshape(3, 4)
 
@@ -469,7 +476,7 @@ def _assert_matches_one_process(results: list[dict[str, Any]]) -> None:
         assert result["loss"] == pytest.approx(loss, rel=1e-5)
         for name, value in expected.items():
             # Loose: the split reduces the products in a different order, and a step's worth of that
-            # difference is what a tensor-parallel run is allowed to cost (ADR-0014's tolerance).
+            # difference is what a tensor-parallel run is allowed to cost.
             assert torch.allclose(result["parameters"][name], value, atol=1e-6), name
 
 
@@ -496,7 +503,7 @@ def test_fsdp2_tensor_parallel_trains_the_model_one_process_would_have(tmp_path:
 
     Two CPU ranks only reach a ``(1, 2)`` mesh, so this pins the composition -- the mesh, the order,
     and one training step through both -- and not a data axis wider than one. A real ``(2, 2)`` needs
-    four ranks and is left to the GPU validation the ADR asks for.
+    four ranks and requires a separate GPU check.
     """
     pytest.importorskip("torch.distributed.fsdp")
     results = _spawn(_fsdp2_tensor_parallel_worker, tmp_path)
@@ -594,3 +601,359 @@ def test_fsdp2_fp16_grad_scaler_synchronizes_found_inf(tmp_path: pathlib.Path) -
         assert rank_result["step_skipped"] is True
         assert rank_result["scale_before"] == 2.0**8
         assert rank_result["scale_after"] == 2.0**7
+
+
+def _sharded_averages_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Compare two-rank averages with dense PyTorch, including integral BatchNorm counters."""
+    _init(rank, world_size, init_file)
+
+    def initialize(module: torch.nn.Module) -> bool:
+        if isinstance(module, torch.nn.Linear):
+            torch.nn.init.constant_(module.weight, 0.25)
+            torch.nn.init.zeros_(module.bias)
+            return True
+        return False
+
+    def build() -> torch.nn.Module:
+        return torch.nn.Sequential(
+            torch.nn.Linear(4, 8), torch.nn.ReLU(), torch.nn.Linear(8, 2), torch.nn.BatchNorm1d(2)
+        )
+
+    try:
+        with torch.device("meta"):
+            unseeded = build()
+        with pytest.raises(ValueError, match="deterministic initializer"):
+            FullyShardedDataParallelStrategy(device="cpu").prepare({"model": unseeded}, {})
+
+        def random_override(module: torch.nn.Module) -> bool:
+            if isinstance(module, torch.nn.Linear):
+                generator = torch.Generator().manual_seed(23)
+                assert isinstance(module.weight, torch.distributed.tensor.DTensor)
+                torch.nn.init.uniform_(module.weight.to_local(), generator=generator)
+                torch.nn.init.zeros_(module.bias)
+                return True
+            return False
+
+        with torch.device("meta"):
+            random_model = build()
+        with pytest.raises(ValueError, match="deterministic initializer"):
+            FullyShardedDataParallelStrategy(device="cpu", initializers={"model": random_override}).prepare(
+                {"model": random_model}, {}
+            )
+        initializers = {"model": initialize}
+        strategies = (
+            FullyShardedDataParallelStrategy(
+                device="cpu", initializers=initializers, shard_modules=["0"], reshard_after_forward=False
+            ),
+            TensorParallelStrategy(
+                device="cpu", initializers=initializers, parallel_modules=[("0", "column"), ("2", "row")]
+            ),
+        )
+        for strategy in strategies:
+            for buffers in (False, True):
+                options = {"multi_avg_fn": torch.optim.swa_utils.get_ema_multi_avg_fn(0.9), "use_buffers": buffers}
+                with torch.device("meta"):
+                    model = build()
+                    shadow = torch.optim.swa_utils.AveragedModel(model, **options).eval().requires_grad_(False)
+                model = strategy.prepare({"model": model}, {"model": shadow})["model"]
+                reference = build()
+                for layer in reference.modules():
+                    initialize(layer)
+                dense = torch.optim.swa_utils.AveragedModel(reference, **options).eval()
+                x = torch.ones(4, 4)
+                with torch.no_grad():
+                    for _ in range(3):
+                        for live, average in ((model, shadow), (reference, dense)):
+                            for parameter in live.parameters():
+                                parameter.add_(0.1)
+                            live.get_buffer("3.num_batches_tracked").add_(1)
+                            average.update_parameters(live)
+                        torch.testing.assert_close(shadow(x), dense(x))
+                        count = "module.3.num_batches_tracked"
+                        assert shadow.get_buffer(count).item() == dense.get_buffer(count).item()
+                        assert isinstance(shadow.get_parameter("module.0.weight"), torch.distributed.tensor.DTensor)
+        _report(result_dir, rank, {"updates": shadow.n_averaged.item()})
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sharded_averages_follow_native_buffer_policy_after_inference(tmp_path: pathlib.Path) -> None:
+    """Repeated inference must use new shards, even if the training root stays gathered after a forward."""
+    assert _spawn(_sharded_averages_worker, tmp_path) == [{"updates": 3}] * WORLD_SIZE
+
+
+def _fill(module: torch.nn.Module) -> bool:
+    """Initialize deterministically: random draws on a CPU model axis are refused."""
+    for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
+        torch.nn.init.constant_(tensor, 0.25)
+    return True
+
+
+def _prepared(strategy: Any, build: Callable[[], torch.nn.Module]) -> tuple[Any, AveragedModel, Any]:
+    """Build a model and its average where *strategy* wants them, as the command does, and prepare both."""
+    strategy.initializers = {"model": _fill}
+    with torch.device(strategy.initialization_device):
+        module = build()
+        # Prepare initializes an eager model on rank 0 alone, but the dense reference runs on every rank.
+        for layer in module.modules():
+            _fill(layer)
+        average = AveragedModel(module, multi_avg_fn=get_ema_multi_avg_fn(0.5)).requires_grad_(False)
+    model = strategy.prepare({"model": module}, {"model": average})["model"]
+    return model, average, torch.optim.SGD(model.parameters(), lr=0.1)
+
+
+def _assert_same_state(sharded: torch.nn.Module, dense: torch.nn.Module) -> None:
+    """Compare every parameter and buffer name, shared ones included; collective."""
+    expected = dense.state_dict()
+    actual = {name: _full(tensor) for name, tensor in sharded.state_dict().items()}
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
+
+
+class _TiedModel(_MLPModel):
+    """An output layer sharing the embedding's weight and buffer, around the parallelized pair."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.embedding = torch.nn.Linear(4, 4, bias=False)
+        self.head = torch.nn.Linear(4, 4, bias=False)
+        self.head.weight = self.embedding.weight
+        self.embedding.register_buffer("scale", torch.ones(1))
+        self.head.register_buffer("scale", self.embedding.get_buffer("scale"))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Write the shared buffer through one owner and read it through the other."""
+        self.embedding.get_buffer("scale").add_(0.5)
+        return self.head(super().forward(self.embedding(x))) * self.head.get_buffer("scale")
+
+
+def _tied_state_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Train a tied model materialized from meta beside a dense one, under every sharded strategy."""
+    _init(rank, world_size, init_file)
+    try:
+        for strategy in (
+            TensorParallelStrategy(device="cpu", parallel_modules=_PLAN),
+            FullyShardedDataParallelStrategy(device="cpu"),
+            FullyShardedTensorParallelStrategy(device="cpu", tensor_parallel_size=2, parallel_modules=_PLAN),
+        ):
+            runs = [_prepared(s, _TiedModel) for s in (strategy, SingleDeviceStrategy(device="cpu"))]
+            for _ in range(2):
+                for model, average, optimizer in runs:
+                    ((model(_TP_INPUT) - _TP_TARGET) ** 2).mean().backward()
+                    optimizer.step()
+                    optimizer.zero_grad()
+                    average.update_parameters(model)
+            (model, average, _), (dense, dense_average, _) = runs
+            for module in (model, average.module):
+                assert module.get_parameter("head.weight") is module.get_parameter("embedding.weight")
+                assert module.get_buffer("head.scale") is module.get_buffer("embedding.scale")
+            _assert_same_state(model, dense)
+            _assert_same_state(average, dense_average)
+        _report(result_dir, rank, {"complete": True})
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_state_tied_inside_a_model_stays_tied_when_materialized_from_meta(tmp_path: pathlib.Path) -> None:
+    """A tie is the architecture: untied, each copy trains on a part of the gradient and no error says so.
+
+    The average has to keep it as well, since it is what gets validated and exported.
+    """
+    assert _spawn(_tied_state_worker, tmp_path) == [{"complete": True}] * WORLD_SIZE
+
+
+def _gathered_average_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Update averages while the live model is gathered, accumulating, and waiting for a backward."""
+    _init(rank, world_size, init_file)
+
+    def loss(model: torch.nn.Module) -> torch.Tensor:
+        return ((model(_TP_INPUT) - _TP_TARGET) ** 2).mean() / 2
+
+    try:
+        common: dict[str, Any] = {"device": "cpu", "reshard_after_forward": False}
+        for strategy in (
+            FullyShardedDataParallelStrategy(**common),
+            FullyShardedDataParallelStrategy(**common, shard_modules=["up"]),
+            FullyShardedTensorParallelStrategy(**common, tensor_parallel_size=2, parallel_modules=_PLAN),
+        ):
+            runs = [_prepared(s, _MLPModel) for s in (strategy, SingleDeviceStrategy(device="cpu"))]
+            for _ in range(3):
+                for model, average, optimizer in runs:
+                    # An unsynchronized micro-step keeps its gradient on the gathered parameters.
+                    sync_gate(model, False)
+                    loss(model).backward()
+                    with torch.no_grad():
+                        model(_TP_INPUT)
+                    average.update_parameters(model)
+                    sync_gate(model, True)
+                    pending = loss(model)
+                    average.update_parameters(model)
+                    pending.backward()
+                    optimizer.step()
+                    optimizer.zero_grad()
+                    # A later optimizer segment runs the model frozen, so no backward reshards it.
+                    model.requires_grad_(False)
+                    model(_TP_INPUT)
+                    average.update_parameters(model)
+                    model.requires_grad_(True)
+            (model, average, _), (dense, dense_average, _) = runs
+            _assert_same_state(average, dense_average)
+            _assert_same_state(model, dense)
+        _report(result_dir, rank, {"updates": int(average.n_averaged)})
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_averages_follow_a_model_its_last_forward_left_gathered(tmp_path: pathlib.Path) -> None:
+    """``reshard_after_forward=False`` must not decide which training flows an average can follow.
+
+    A segment re-running the averaged model without training it leaves gathered parameters behind.
+    Resharding them for the average must cost the run neither a gradient still accumulating nor a
+    backward still pending, so the live model is compared with the dense one as well.
+    """
+    assert _spawn(_gathered_average_worker, tmp_path) == [{"updates": 9}] * WORLD_SIZE
+
+
+def _checkpoint_learner(
+    strategy: FullyShardedDataParallelStrategy | DistributedDataParallelStrategy, *, resume: bool
+) -> Any:
+    """Use a real scheduler wrapper and an independently sharded shadow model."""
+    strategy.resume = resume
+    with torch.device(strategy.initialization_device if resume else "cpu"):
+        module = torch.nn.Linear(4, 2)
+        ema = AveragedModel(module, multi_avg_fn=get_ema_multi_avg_fn(0.9)).requires_grad_(False)
+    models = strategy.prepare({"model": module}, {"model": ema})
+    opt = OptimizerWithNativeScheduler(
+        list(models["model"].named_parameters()),
+        {"opt": "torch.optim.AdamW", "lr": 0.1},
+        {"name": "StepLR", "step_size": 1},
+    )
+    models["ema_model"] = ema
+    learner = SimpleNamespace(
+        models=models,
+        optimizers={"opt": opt},
+        optimizer_models={"opt": ["model"]},
+        steps=5,
+        updates=2,
+        has_updated=False,
+    )
+    learner.restore_counters = lambda steps, updates: setattr(learner, "counters", (steps, updates))
+    return learner
+
+
+def _refuse_partial_checkpoints(
+    rank: int, partial: pathlib.Path, complete: pathlib.Path, strategy: Any, learner: Any, logger: NullLogger
+) -> None:
+    """Fail every rank on rank 0's validation, before any of them loads or publishes a partial checkpoint."""
+    if rank == 0:
+        copytree(complete, partial)
+        (partial / "resume.pt").unlink()
+    with pytest.raises(RuntimeError, match="Invalid resume location"):
+        restore_training_state(
+            resume=str(partial), strategy=strategy, models=learner.models, learner=learner, start_epoch=1, logger=logger
+        )
+    # A save that left its resume data out must not reach the logger.
+    with (
+        pytest.raises(RuntimeError, match="Incomplete pt checkpoint"),
+        checkpoints.saving(logger, (), storage="pt", strategy=strategy) as path,
+    ):
+        strategy.primary(lambda: torch.save({}, path / "weights.pt"))
+
+
+def _checkpoint_publication_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Exercise the collective saver, the shared restore path and a failed primary write."""
+
+    class Recorder(NullLogger):
+        def publish_checkpoint(self, directory: pathlib.Path, reference: str) -> None:
+            assert rank == 0
+            copytree(directory, checkpoint)
+
+        def download_checkpoint(self, reference: str, directory: pathlib.Path) -> pathlib.Path:
+            assert rank == 0
+            if reference == "missing":
+                raise FileNotFoundError("missing checkpoint")
+            return copytree(checkpoint, directory / "local")
+
+    def step(learner: Any) -> None:
+        model = learner.models["model"]
+        opt = learner.optimizers["opt"]
+        sync_gate(model, True)
+        _train_one_step(model, opt)
+        opt.zero_grad()
+        opt.scheduler.step()
+        learner.models["ema_model"].update_parameters(model)
+
+    _init(rank, world_size, init_file)
+    try:
+        logger = Recorder()
+        fsdp = FullyShardedDataParallelStrategy(device="cpu")
+        ddp = DistributedDataParallelStrategy(device="cpu")
+        for strategy, dcp in ((fsdp, None), (fsdp, False), (ddp, None)):
+            checkpoint = pathlib.Path(result_dir) / f"{type(strategy).__name__}-{dcp}"
+            torch.manual_seed(42)
+            live = _checkpoint_learner(strategy, resume=False)
+            step(live)
+            step(live)
+            sync_gate(live.models["model"], False)
+            live.models["model"](torch.ones(3, 4) * (rank + 1)).sum().backward()
+            info = TorchTrainer(
+                device="cpu",
+                learner=live,
+                tracker=TorchTracker.from_criteria(["loss"]),
+                data=SimpleDataProvider(training_dataset=[]),
+            )
+            info.epoch = 1
+            saver = TrainingStateSaver(logger=logger, strategy=strategy, dcp=dcp)
+            saver.on_epoch_end(info)
+            assert (checkpoint / "weights").is_dir() == (strategy is fsdp and dcp is None)
+            assert not list(checkpoint.glob("gradients-*.pt"))
+            fresh = _checkpoint_learner(strategy, resume=True)
+            assert (
+                restore_training_state(
+                    resume="remote",
+                    strategy=strategy,
+                    models=fresh.models,
+                    learner=fresh,
+                    start_epoch=1,
+                    logger=logger,
+                )
+                == 2
+            )
+            assert fresh.counters == (5, 2)
+            assert int(fresh.models["ema_model"].n_averaged) == 2
+            # The reference takes three complete updates without the discarded rank-local backward.
+            torch.manual_seed(42)
+            reference = _checkpoint_learner(strategy, resume=False)
+            for _ in range(3):
+                step(reference)
+            step(fresh)
+            torch.testing.assert_close(
+                strategy.state_dict(reference.models), strategy.state_dict(fresh.models), rtol=0, atol=0
+            )
+            assert fresh.optimizers["opt"].scheduler.state_dict() == reference.optimizers["opt"].scheduler.state_dict()
+        with pytest.raises(RuntimeError, match="FileExistsError"):
+            saver.on_epoch_end(info)
+        with pytest.raises(RuntimeError, match="missing checkpoint"):
+            restore_training_state(
+                resume="missing", strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=logger
+            )
+        _refuse_partial_checkpoints(rank, pathlib.Path(result_dir) / "partial", checkpoint, strategy, fresh, logger)
+        with pytest.raises(ValueError, match="no state for model"):
+            strategy.load_state_dict(live.models, {}, None, {"models": {}} if rank == 0 else None)
+        _report(result_dir, rank, {"complete": True})
+    finally:
+        dist.destroy_process_group()
+
+
+def test_checkpoint_publication_and_next_update_across_ranks(tmp_path: pathlib.Path) -> None:
+    """Both layouts resume with fresh gradients, and rank 0's I/O or validation failure reaches both ranks.
+
+    A peer that missed the failure would enter the next collective alone and hang. The gloo group timeout
+    in `_init` bounds that hang so the test fails instead of stalling.
+    """
+    assert all(result["complete"] for result in _spawn(_checkpoint_publication_worker, tmp_path))

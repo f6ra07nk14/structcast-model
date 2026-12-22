@@ -57,10 +57,10 @@ LEARNERS:
               lr: {{lr}}
               weight_decay: {{weight_decay}}
               layer_decay: {{layer_decay}}
-              _jinja_group_: {{backbone}}
               {% if layer_decay_type is none %}
               layer_group_regexes: []
               {% elif layer_decay_type == "single" %}
+              _jinja_group_: {{backbone}}
               {% raw %}
               _jinja_yaml_: |-
                 {% set cum_depths = [0] + depths | cumsum %}
@@ -83,6 +83,7 @@ LEARNERS:
                   {% endfor %}
               {% endraw %}
               {% elif layer_decay_type == "group" %}
+              _jinja_group_: {{backbone}}
               {% raw %}
               _jinja_yaml_: |-
                 {% set cum_depths = [0] + depths | cumsum %}

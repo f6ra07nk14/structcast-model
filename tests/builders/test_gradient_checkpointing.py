@@ -1,7 +1,7 @@
 """Tests for the shared `GRADIENT_CHECKPOINTING` field and the three emissions it drives.
 
 The field is one `UserDefinedLayer` member across the three frameworks, validated per framework
-against the keywords of that framework's mechanism (`docs/adr/0020`). What is asserted here is what
+against the keywords of that framework's mechanism. What is asserted here is what
 a user of a build can see: which class a generated layer inherits, which imports the module gains,
 which configurations stay separate classes -- and, above all, that a layer that does not ask for
 checkpointing is emitted exactly as it was before the field existed.

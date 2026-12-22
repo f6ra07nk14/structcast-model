@@ -41,7 +41,7 @@ def test_every_cli_parameter_has_help() -> None:
 
 
 def test_every_compile_option_comes_from_one_factory() -> None:
-    """`--compile` means one thing on all six commands (`docs/adr/0024`), so one factory declares all six.
+    """`--compile` means one thing on all six commands, so one factory declares all six.
 
     Written per command, the flag came to carry four meanings and no two texts agreed on the value
     grammar. Pinning the parser identity and the shared sentence catches the way that comes back: a

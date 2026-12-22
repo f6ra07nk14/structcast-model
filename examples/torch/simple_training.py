@@ -137,7 +137,7 @@ class SimpleLearner:
         # The criteria both steps return. The CLI reads them off the learner to build the tracker
         # and the progress-bar rows, unless `--learner-outputs` overrides them.
         self.outputs = ["loss", "accuracy"]
-        # The learner owns the training counters: the trainer only reads them (docs/adr/0018).
+        # The learner owns the training counters: the trainer only reads them.
         self._steps = 0
         self._updates = 0
         self._has_updated = False
@@ -161,7 +161,7 @@ class SimpleLearner:
     def flow_functions(self) -> dict[str, Any]:
         """The compile units of this learner: the attributes holding its flow functions, by name.
 
-        The flow functions are what `torch.compile` is applied to, never the step (ADR-0004): the
+        The flow functions are what `torch.compile` is applied to, never the step: the
         CLI walks this mapping and rebinds each name with the compiled wrapper. Returning `{}` --
         the easy shortcut when a learner writes its steps whole -- silently opts the run out of
         that stage and leaves only the models compiled.
@@ -208,7 +208,7 @@ class SimpleLearner:
 
         The step stays eager on purpose. It owns the host-side counters and the optimizer calls,
         which a compiled region could only turn into graph breaks and guards; the tensor work sits
-        in the flow function instead, which is the unit the CLI compiles (ADR-0004, docs/adr/0018).
+        in the flow function instead, which is the unit the CLI compiles.
         Calling it through the attribute is what makes that compilation take effect.
 
         Args:

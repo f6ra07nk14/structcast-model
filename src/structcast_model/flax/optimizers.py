@@ -15,9 +15,9 @@ from flax import nnx
 def unwrap_variables(tree: Any) -> Any:
     """Return the tree with every `flax.nnx.Variable` leaf replaced by the value it holds.
 
-    This is `nnx.as_pure` written out by hand, because the supported flax floor, 0.12.6, still calls
-    that function `nnx.pure` -- the rename landed in 0.12.7. Walking the tree here is what keeps one
-    code path across the whole supported range instead of a version branch at every call site.
+    This is the `Variable`-leaf tree walk of `nnx.as_pure`, as one `jax.tree.map`. It was written by
+    hand when the supported flax floor, 0.12.6, still called that function `nnx.pure`, and it is kept
+    as a stable local function.
 
     Args:
         tree (Any): The pytree to strip, typically an optimizer state.

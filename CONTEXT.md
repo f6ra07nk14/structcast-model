@@ -88,15 +88,27 @@ from the active Keras backend.
 _Avoid_: backend branch, per-backend conditional
 
 **State backend**:
-The serialization component behind a Logger's training-state methods: it turns a training state into one
-artifact file and back into host-memory state. Each framework supplies one; loggers default to the torch
-backend.
-_Avoid_: serializer, checkpoint writer
+The framework-specific component that stores weights and resume data in files or sharded directories.
+A Logger transfers complete artifacts. A strategy provides the target layout for distributed restore.
 
 **Training state**:
-The checkpoint artifact produced at epoch end — model weights, optimizer states, gradient-scaler states, and
-progress metadata — sufficient to resume a training run at an epoch boundary.
-_Avoid_: checkpoint dict, snapshot
+The weights and complementary data needed to resume at an epoch boundary, including optimizer and
+scaler state, counters and the target, direction, value and step of every best criterion.
+Torch resumes with a fresh gradient accumulation window. Saving alone preserves live gradients
+across epochs. Only completed updates contribute gradients to the saved weights.
+
+**Checkpoint strategy**:
+The operations that run a shared filesystem or logger action once and synchronize participating
+processes. The checkpoint lifecycle owns staging, publication and best records. Framework code
+owns tensor serialization and restoration.
+
+**Checkpoint manifest**:
+The completion record for a saved epoch. It identifies weights and resume data and preserves the
+source run and immutable location of each saved best. Multiple criteria can reference the same weights.
+
+**Shadow model**:
+A learner-declared exponential moving average (EMA). Torch and Flax expose independent inference
+models. Keras uses optimizer averages during validation and retains live variables for training.
 
 ### Data
 

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Generic, Literal, Se
 
 from pydantic import (
     AfterValidator,
+    AliasChoices,
     Field,
     FilePath,
     SerializerFunctionWrapHandler,
@@ -39,10 +40,14 @@ SPEC_EVAL = register_resolver("eval", lambda x: x)
 class Parameters(BaseParameters):
     """Parameters for template formatting."""
 
-    shared: dict[str, Any] = Field(default_factory=dict, alias="SHARED")
+    shared: dict[str, Any] = Field(
+        default_factory=dict, alias="SHARED", validation_alias=AliasChoices("SHARED", "_shared_")
+    )
     """Shared parameters for all groups."""
 
-    default: dict[str, Any] = Field(default_factory=dict, alias="DEFAULT")
+    default: dict[str, Any] = Field(
+        default_factory=dict, alias="DEFAULT", validation_alias=AliasChoices("DEFAULT", "_default_")
+    )
     """Default parameters for the default group."""
 
 

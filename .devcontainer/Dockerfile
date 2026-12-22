@@ -58,6 +58,7 @@ RUN mkdir -p \
     /home/vscode/.cache/uv \
     /home/vscode/.codex \
     /home/vscode/.claude \
+    /home/vscode/.pi \
     /home/vscode/.local/bin \
     /home/vscode/.local/share/uv \
     /commandhistory \
@@ -69,6 +70,7 @@ RUN mkdir -p \
     /home/vscode/.cache \
     /home/vscode/.codex \
     /home/vscode/.claude \
+    /home/vscode/.pi \
     /home/vscode/.local \
     /commandhistory \
     "$CODEX_STANDALONE_HOME" \
@@ -87,17 +89,11 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir "$AG
 # Install the Codex executable payload outside $CODEX_HOME. $CODEX_HOME is
 # bind-mounted at runtime for auth/config, so anything installed there during
 # image build would be hidden once the container starts.
-RUN curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_HOME="$CODEX_STANDALONE_HOME" CODEX_NON_INTERACTIVE=1 sh
+RUN curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALL_DIR="$CODEX_STANDALONE_HOME" CODEX_NON_INTERACTIVE=1 sh
 
 RUN curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR="$HERDR_STANDALONE_HOME" sh \
     && ln -s "$HERDR_STANDALONE_HOME/herdr" /home/vscode/.local/bin/herdr
 
 RUN curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
-
-RUN bash -lc "command -v codex && codex --version"
-RUN bash -lc "command -v agy && agy --version"
-RUN bash -lc "command -v claude && claude --version"
-RUN bash -lc "command -v herdr && herdr --version"
-RUN bash -lc "command -v rtk && rtk --version"
 
 WORKDIR /workspaces

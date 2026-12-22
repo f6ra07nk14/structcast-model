@@ -189,7 +189,7 @@ def test_flax_builder_eval_rngs_renders_in_init() -> None:
 
 def test_flax_builder_cfg_convnext_builds_expected_topology() -> None:
     """Build Flax ConvNeXt model from cfg and check key topology outputs."""
-    parameters = {"DEFAULT": {"backbone": "tiny", "num_classes": 10}}
+    parameters: dict[str, dict[str, Any]] = {"DEFAULT": {"backbone": "tiny"}, "SHARED": {"num_classes": 10}}
     builder = FlaxBuilder.from_path(CFG_DIR / "flax" / "models" / "ConvNeXtV2.yaml")
     built = builder(parameters=parameters, classname="ConvNeXtFlaxTiny")
     assert built.classname == "ConvNeXtFlaxTiny"
@@ -475,11 +475,12 @@ def test_flax_learner_applies_the_optimizer_pattern_to_the_models_it_owns() -> N
 
 
 def test_flax_learner_never_reads_a_variable_value_or_an_update_result() -> None:
-    """Two cross-version rules of the supported flax range (0.12.6..0.12.9) are pinned here.
+    """Generated code never reads `Variable.value` and never consumes `nnx.Optimizer.update`'s result.
 
-    `Variable.value` is deprecated in favour of `variable[...]`, and `nnx.Optimizer.update` returns
-    `None` on the floor version, so generated code that consumed either would break on one end of
-    the range.
+    The `update` rule was cross-version while the floor was 0.12.6, whose `update` returned `None`.
+    Under the 0.12.8 floor neither rule differs across the supported range: `update` returns the
+    updates from 0.12.7 on, and `Variable.value` warns as deprecated in favour of `variable[...]` in
+    every release from 0.12.6 through 0.12.12.
     """
     script = _learner_script(SEGMENTS_YAML)
 
@@ -773,7 +774,7 @@ def test_flax_single_segment_learner_cfgs_wrap_the_whole_chain_in_multi_steps(na
 
     The generated step reads its update gate off the optimizer's outermost `opt_state`, so a window
     nested inside the `optax.chain` would accumulate exactly the same and still report an update on
-    every step (`docs/adr/0019`). Both templates offer clipping and accumulation as independent
+    every step. Both templates offer clipping and accumulation as independent
     parameters, so the combination is where a misplaced wrapper would hide.
     """
     parameters = {"DEFAULT": {"clip_grad_norm": 1.0, "accumulate_gradients": 4}}
@@ -1088,7 +1089,7 @@ def test_flax_learner_emits_the_average_as_a_state_and_the_view_applied_from_it(
     Both are kept: the state is what an Update blends, the view is what a flow runs and what the
     `models` property carries to a checkpoint -- they share their variables, so saving the view saves
     the average. The default filters to the parameters, which is the only thing that can be blended:
-    an RNG key cannot be multiplied by a float at all (`docs/adr/0021`).
+    an RNG key cannot be multiplied by a float at all.
     """
     script = _ema_script()
 
@@ -1217,3 +1218,13 @@ def test_a_precision_keyword_written_on_a_layer_is_emitted_exactly_as_written() 
 
     assert "self.wired = Linear(dtype=dtype, param_dtype=param_dtype)\n" in script
     assert "self.fixed = Linear(dtype=jax.numpy.bfloat16)\n" in script
+
+
+def test_nested_assignment_is_passed_to_a_later_optimizer() -> None:
+    """Nested targets must be available in source order to later updates."""
+    raw = load_any(SEGMENTS_YAML)
+    raw["LEARNERS"][0]["FLOW"].append(["eval: ((x, y), x)", [["left", "right"], "last"], None])
+    raw["LEARNERS"][1]["EXTRA"] = {"value": "eval: left + right + last"}
+    script = FlaxLearnerBuilder(raw=raw, current_path=str(SEGMENTS_YAML))().scripts[-1]
+    compile(script, "nested.py", "exec")
+    assert "return loss_ab, (loss_ab, left, right, last,)" in script

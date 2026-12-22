@@ -4,6 +4,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 import os
 from pathlib import Path
+from shutil import copytree
 from time import time
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -11,6 +12,7 @@ from structcast.utils.base import dump_yaml_to_string
 from typer import Argument, Option, Typer
 
 import structcast_model as scm
+from structcast_model.checkpoints import loading
 import structcast_model.commands.shared_args as scm_args
 from structcast_model.commands.utils import (
     bool_or_path_or_dict_parser,
@@ -57,6 +59,13 @@ device = Option(
     '"gpu:0"). If not specified, the first available JAX device is used.',
 )
 compile_pattern: dict[str, Any] | None = scm_args.compile_option('"nnx.jit"')
+
+
+@app.command()
+def export(source: Path = scm_args.checkpoint_source, destination: Path = scm_args.export_destination) -> None:
+    """Export named models as a standalone Orbax checkpoint without optimizer state."""
+    with loading(scm_loggers.NullLogger(), str(source), (), formats=("orbax",)) as (directory, _):
+        copytree(directory / "weights" / "models", destination)
 
 
 @creator.command(name="model")
@@ -332,9 +341,11 @@ def train(  # noqa: PLR0913, PLR0917
     logger_type = scm_loggers.MLflowLogger if logger_name == "mlflow" else scm_loggers.WandbLogger
     logger: scm_loggers.Logger = logger_type(experiment=experiment, state_backend=scm_loggers.FlaxStateBackend())
     optimizer_hashes = _optimizer_hashes(learner)
+    bests = scm_flax.FlaxBestCriterion.from_criteria(higher_criteria, lower_criteria, save_criteria, logger=logger)
     if resume is not None:
         start_epoch = scm_flax.restore_training_state(
             resume=resume,
+            bests=bests,
             strategy=strategy,
             models=dict(learner.models),
             learner=learner,
@@ -360,12 +371,10 @@ def train(  # noqa: PLR0913, PLR0917
     saver = scm_flax.FlaxTrainingStateSaver(
         logger=logger,
         strategy=strategy,
+        bests=bests,
         extra_meta={"seed": seed, "config_hash": config_digest, "optimizer_hashes": dict(optimizer_hashes)},
     )
-    bests = scm_flax.FlaxBestCriterion.from_criteria(
-        higher_criteria, lower_criteria, save_criteria, logger=logger, strategy=strategy
-    )
-    trainer.callbacks = [display, logger, saver, *bests]
+    trainer.callbacks = [display, logger, *bests, saver]
     arguments = {
         **reduce_dict(log_arguments),
         "models": model_patterns,

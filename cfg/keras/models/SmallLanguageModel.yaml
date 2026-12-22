@@ -11,10 +11,7 @@ PARAMETERS:
   DEFAULT:
     size: tiny
   SHARED:
-    # "vocab_size", "max_seq_len" and "dropout" are shared instead of default parameters: the flows
-    # below select a size group with "_jinja_group_", and a group sees its own parameters merged
-    # with the shared ones, never the default ones. Overriding them on the command line therefore
-    # means overriding them on the selected size group, e.g. -p "tiny: {vocab_size: 100}".
+    # Override shared values across sizes with -p "SHARED: {vocab_size: 100}".
     vocab_size: 65 # the character vocabulary of Tiny Shakespeare
     # Only the length of the "INPUT_SHAPES" dummy forward: the rotary position embedding below
     # derives its angles from the sequence length of the actual input, so the model has no position
@@ -63,7 +60,7 @@ Backbone:
       {% raw %}
         _jinja_yaml_: |-
           {% for i in range(depth) %}
-          - [feature, feature, "block{{i}}", {TYPE: Block, PARAM: {DEFAULT: {dim: {{dim}}, heads: {{heads}}, dropout: {{dropout}}}}}]
+          - [feature, feature, "block{{i}}", {TYPE: Block, PARAM: {DEFAULT: {dim: {{dim}}, heads: {{heads}}}}}]
           {% endfor %}
       {% endraw %}
 Block:

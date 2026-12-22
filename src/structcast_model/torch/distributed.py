@@ -12,23 +12,38 @@ Every ``state_dict``/``load_state_dict`` implementation routes through
 """
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import chain
 from logging import getLogger
 import os
+import pickle
+import random
 import re
-from types import ModuleType
-from typing import Any, Literal, ParamSpec, TypeGuard, TypeVar, overload
+from types import MethodType, ModuleType
+from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeGuard, TypeVar, cast, overload
 
+import numpy as np
 from structcast.utils.lazy_import import try_import
-from timm.layers import convert_sync_batchnorm
-from timm.utils.distributed import init_distributed_device_so, is_distributed_env, world_info_from_env
+from torch.distributed.tensor import DTensor
 from torch.nn.modules.batchnorm import _BatchNorm
+from torch.optim.swa_utils import AveragedModel, get_swa_multi_avg_fn
+from torch.utils._python_dispatch import TorchDispatchMode
 from typing_extensions import Protocol, runtime_checkable
 
+from structcast_model.checkpoints import CheckpointStrategy
 from structcast_model.torch.utils import get_torch_device, get_torch_device_type
 import torch
+
+if TYPE_CHECKING:
+    from timm import layers as timm_layers
+    from timm.utils import distributed as timm_distributed
+else:
+    from structcast.utils.lazy_import import LazyModuleImporter
+
+    timm_layers = LazyModuleImporter("timm.layers")
+    timm_distributed = LazyModuleImporter("timm.utils.distributed")
 
 logger = getLogger(__name__)
 
@@ -111,11 +126,11 @@ def initial_distributed_env(
         If return_dict is False, returns a tuple of (device, global_rank, local_rank, world_size, distributed).
         If return_dict is True, returns a dictionary with device, global_rank, local_rank, world_size, distributed keys.
     """
-    if is_distributed_env() and torch.distributed.is_initialized():
+    if timm_distributed.is_distributed_env() and torch.distributed.is_initialized():
         if "SLURM_PROCID" in os.environ:
-            local_rank, global_rank, world_size = world_info_from_env()
+            local_rank, global_rank, world_size = timm_distributed.world_info_from_env()
         else:
-            local_rank, _, _ = world_info_from_env()
+            local_rank, _, _ = timm_distributed.world_info_from_env()
             world_size = torch.distributed.get_world_size()
             global_rank = torch.distributed.get_rank()
         device_type = get_torch_device_type(device)
@@ -128,7 +143,9 @@ def initial_distributed_env(
         }
     else:
         device = get_torch_device(device)
-        result = init_distributed_device_so(device=device, dist_backend=dist_backend, dist_url=dist_url)
+        result = timm_distributed.init_distributed_device_so(
+            device=device, dist_backend=dist_backend, dist_url=dist_url
+        )
     if return_dict:
         return result
     return result["device"], result["global_rank"], result["local_rank"], result["world_size"], result["distributed"]
@@ -216,18 +233,27 @@ def split_mixed_param_groups(optimizer: _HasParamGroups) -> None:
 
 
 @runtime_checkable
-class DistributedStrategy(Protocol):
+class DistributedStrategy(CheckpointStrategy, Protocol):
     """Protocol for the strategy owning the distributed lifecycle of a training run.
 
-    ``wrap`` must run after shape resolution and initializers but before the learner is
-    constructed, because generated learner step closures and optimizers capture the exact module
-    objects handed to ``__init__``. ``sync_initial_weights`` must run before ``wrap`` so all
-    implementations broadcast plain tensors.
+    The learner creates any averages, then calls ``prepare`` before constructing optimizers
+    and capturing the prepared modules in its step closures.
 
     Checkable with ``isinstance`` only: ``data_rank`` and ``data_world_size`` are non-method members,
     and ``issubclass`` against a protocol that has any of those raises ``TypeError`` by design --
     attribute-style annotations are counted the same way, so there is no spelling that keeps it.
     """
+
+    compile_kw: Mapping[str, Any] | None
+
+    @property
+    def initialization_device(self) -> str:
+        """Device on which the command builds the unprepared model."""
+
+    def prepare(
+        self, models: Mapping[str, torch.nn.Module], averages: Mapping[str, AveragedModel]
+    ) -> OrderedDict[str, torch.nn.Module]:
+        """Prepare the live models and their averages before an optimizer captures parameters."""
 
     @property
     def data_rank(self) -> int:
@@ -269,11 +295,14 @@ class DistributedStrategy(Protocol):
         models: Mapping[str, torch.nn.Module],
         optimizers: Mapping[str, Any] | None = None,
         optimizer_models: Mapping[str, list[str]] | None = None,
+        *,
+        sharded: bool = False,
     ) -> dict[str, Any]:
         """Produce ``{"models": ..., "optimizers": ...}`` with wrapper-free keys.
 
         Collective for distributed strategies: every rank must call it; rank 0 receives the
-        gathered tensors and the other ranks receive empty mappings.
+        gathered tensors and the other ranks receive empty mappings. With sharded=True each
+        rank receives its own DCP tensors.
         """
 
     def load_state_dict(
@@ -282,12 +311,16 @@ class DistributedStrategy(Protocol):
         optimizers: Mapping[str, Any],
         optimizer_models: Mapping[str, list[str]] | None,
         state: dict[str, Any] | None,
+        *,
+        shared: bool = False,
+        sharded: bool = False,
     ) -> dict[str, Any]:
         """Load a training state produced by :meth:`state_dict` back into models and optimizers.
 
         Collective for distributed strategies: rank 0 passes the loaded *state*, the other ranks
-        pass ``None``. Returns the non-tensor parts of the state (``meta``, ``grad_scalers``) on
-        every rank.
+        pass ``None``. Set shared=True when every rank has read a full checkpoint from
+        shared storage, or sharded=True when DCP has loaded local shards. Returns the
+        non-tensor parts of the state (``meta``, ``grad_scalers``) on every rank.
         """
 
 
@@ -297,6 +330,13 @@ def _optimizer_container(
 ) -> torch.nn.Module:
     """Group the models an optimizer owns so DCP can resolve its parameter FQNs."""
     return torch.nn.ModuleDict({n: models[n] for n in names})
+
+
+def _split_optimizer(optimizer: Any) -> tuple[Any, Any]:
+    """Keep the native optimizer visible to DCP and the scheduler in the small resume payload."""
+    if hasattr(optimizer, "scheduler") and isinstance(getattr(optimizer, "optimizer", None), torch.optim.Optimizer):
+        return optimizer.optimizer, optimizer.scheduler
+    return optimizer, None
 
 
 def _innermost_module(module: torch.nn.Module) -> torch.nn.Module:
@@ -340,32 +380,43 @@ class _StateDictMixin:
             post()
         self._api = _dcp_state_dict if _dcp_imports.is_successful else None
 
-    def _options(self, api: Any) -> Any:
-        return api.StateDictOptions(full_state_dict=True, cpu_offload=True)
-
-    def _load_options(self, api: Any) -> Any:
-        return api.StateDictOptions(full_state_dict=True, broadcast_from_rank0=self._broadcast_on_load)
-
     def state_dict(
         self,
         models: Mapping[str, torch.nn.Module],
         optimizers: Mapping[str, Any] | None = None,
         optimizer_models: Mapping[str, list[str]] | None = None,
+        *,
+        sharded: bool = False,
     ) -> dict[str, Any]:
         """Produce wrapper-free model (and optimizer) state dicts. See :class:`DistributedStrategy`."""
+        if sharded and optimizers:
+            for name, optimizer in optimizers.items():
+                if not optimizer_models or not optimizer_models.get(name):
+                    raise ValueError(
+                        f'DCP needs an optimizer_models pairing for "{name}" to allocate its state before restore.'
+                    )
+                native, _ = _split_optimizer(optimizer)
+                if not isinstance(native, torch.optim.Optimizer):
+                    raise ValueError(
+                        f'DCP needs a torch.optim.Optimizer for "{name}", directly or inside a scheduler wrapper.'
+                    )
         api = self._api
         if api is None:
             states: dict[str, Any] = {"models": {n: _innermost_module(m).state_dict() for n, m in models.items()}}
             if optimizers is not None:
                 states["optimizers"] = {n: o.state_dict() for n, o in optimizers.items()}
             return states
-        options = self._options(api)
+        options = api.StateDictOptions(full_state_dict=not sharded, cpu_offload=not sharded)
         states = {"models": {n: api.get_model_state_dict(m, options=options) for n, m in models.items()}}
         if optimizers is not None:
             if not optimizer_models and optimizers:
                 self._require_pairing_or_warn("saving")
             optimizer_states: dict[str, Any] = {}
             for name, optimizer in optimizers.items():
+                if optimizer_models:
+                    optimizer, scheduler = _split_optimizer(optimizer)
+                    if scheduler is not None:
+                        states.setdefault("schedulers", {})[name] = scheduler.state_dict()
                 if optimizer_models and self._dcp_handles(optimizer, "saving"):
                     optimizer_states[name] = api.get_optimizer_state_dict(
                         _optimizer_container(models, optimizer_models[name]), optimizer, options=options
@@ -381,21 +432,28 @@ class _StateDictMixin:
         optimizers: Mapping[str, Any],
         optimizer_models: Mapping[str, list[str]] | None,
         state: dict[str, Any] | None,
+        *,
+        shared: bool = False,
+        sharded: bool = False,
     ) -> dict[str, Any]:
         """Load a saved training state. See :class:`DistributedStrategy`."""
-        holds_state = state is not None
-        state = self._share_state(state)
+        if not (shared or sharded):
+            state = self._share_state(state)
+        if state is None:
+            raise ValueError("A training state is required to resume from.")
         api = self._api
         model_states = state.get("models", {})
         optimizer_states = state.get("optimizers", {})
-        if holds_state:
-            for name in models:
-                if name not in model_states:
-                    raise ValueError(
-                        f'The saved training state carries no state for model "{name}": it was written '
-                        "before that model was declared -- an EMA shadow added to the learner since, most "
-                        "likely. Resume with the learner the checkpoint was saved from, or start a fresh run."
-                    )
+        for name in models:
+            if name not in model_states:
+                raise ValueError(
+                    f'The saved training state carries no state for model "{name}": it was written '
+                    "before that model was declared -- an EMA shadow added to the learner since, most "
+                    "likely. Resume with the learner the checkpoint was saved from, or start a fresh run."
+                )
+        for name in optimizers:
+            if name not in optimizer_states:
+                raise ValueError(f'The saved training state carries no state for optimizer "{name}".')
         if api is None:
             for name, module in models.items():
                 _innermost_module(module).load_state_dict(model_states[name])
@@ -403,34 +461,50 @@ class _StateDictMixin:
                 optimizer.load_state_dict(optimizer_states[name])
             return state
         for name, module in models.items():
-            api.set_model_state_dict(module, model_states.get(name, {}), options=self._load_options(api))
+            api.set_model_state_dict(
+                module,
+                model_states[name],
+                options=api.StateDictOptions(
+                    full_state_dict=not sharded,
+                    broadcast_from_rank0=self._broadcast_on_load and not (shared or sharded),
+                ),
+            )
         if not optimizer_models and optimizers:
             self._require_pairing_or_warn("loading")
         for name, optimizer in optimizers.items():
+            optimizer, scheduler = _split_optimizer(optimizer) if optimizer_models else (optimizer, None)
             if optimizer_models and self._dcp_handles(optimizer, "loading"):
                 self._set_optimizer_state(
                     api,
                     _optimizer_container(models, optimizer_models[name]),
                     optimizer,
-                    optimizer_states.get(name, {}),
+                    optimizer_states[name],
+                    sharded=sharded,
                 )
             else:
                 optimizer.load_state_dict(optimizer_states[name])
+            if scheduler is not None:
+                scheduler.load_state_dict(state["schedulers"][name])
         return state
 
     def _dcp_handles(self, optimizer: object, action: str) -> TypeGuard[torch.optim.Optimizer]:
         """Whether DCP can key this optimizer's state by parameter FQNs.
 
-        Optimizer proxies (e.g. the example ``AdamWWithCosine``) are not ``torch.optim.Optimizer``
-        instances and merge scheduler state into their own ``state_dict``; DCP would reject the
-        object and drop that merged state, so they save and load through their own state dicts.
+        A proxy exposing a native optimizer and a scheduler has already been split.
+        Other proxies require their own state dict on strategies with replicated weights.
         """
         return isinstance(optimizer, torch.optim.Optimizer)
 
     def _set_optimizer_state(
-        self, api: ModuleType, container: torch.nn.Module, optimizer: torch.optim.Optimizer, osd: dict[str, Any]
+        self,
+        api: ModuleType,
+        container: torch.nn.Module,
+        optimizer: torch.optim.Optimizer,
+        osd: dict[str, Any],
+        *,
+        sharded: bool,
     ) -> None:
-        """Load one optimizer's saved state, which arrives in full on every rank.
+        """Load one optimizer's full or locally sharded state.
 
         Optimizer states load without the broadcast option: torch's ``set_optimizer_state_dict``
         must infer a placement device from the *local* optimizer state, and stateless optimizers
@@ -454,7 +528,7 @@ class _StateDictMixin:
                 "or restart training."
             )
         if any(state.values()):
-            options = api.StateDictOptions(full_state_dict=True, strict=self.strict_optimizer_load)
+            options = api.StateDictOptions(full_state_dict=not sharded, strict=self.strict_optimizer_load)
             api.set_optimizer_state_dict(container, optimizer, optim_state_dict=osd, options=options)
             return
         for group, saved in zip(optimizer.param_groups, osd.get("param_groups", []), strict=False):
@@ -475,8 +549,236 @@ class _StateDictMixin:
         )
 
 
-class _CompileMixin:
-    """Default compilation placement: the model root itself is the compile unit."""
+def _local(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.to_local() if isinstance(tensor, DTensor) else tensor
+
+
+def _seed_average(name: str, shadow: torch.nn.Module, model: torch.nn.Module) -> None:
+    """Seed the average without consuming the first update or gathering full parameters."""
+    for a, b in zip(
+        chain(shadow.parameters(), shadow.buffers()),
+        chain(model.parameters(), model.buffers()),
+        strict=True,
+    ):
+        if isinstance(a, DTensor) != isinstance(b, DTensor) or (
+            isinstance(a, DTensor)
+            and isinstance(b, DTensor)
+            and (a.device_mesh != b.device_mesh or a.placements != b.placements)
+        ):
+            raise ValueError(f"EMA and live parameter placements differ for {name}.")
+        _local(a).copy_(_local(b))
+
+
+def _to_empty(model: torch.nn.Module, device: str) -> None:
+    """Allocate *model*'s storage on *device*, keeping a tensor object registered in several places one object.
+
+    ``Module.to_empty`` replaces a plain tensor leaving meta once per slot holding it, so a tied weight
+    or buffer would come back as independent copies that train apart without an error. ``DTensor``
+    parameters are swapped in place and keep their ties.
+    """
+    slots: dict[int, list[tuple[dict[str, Any], str]]] = {}
+    for module in model.modules():
+        for tensors in cast(tuple[dict[str, Any], ...], (module._parameters, module._buffers)):
+            for name, tensor in tensors.items():
+                if tensor is not None:
+                    slots.setdefault(id(tensor), []).append((tensors, name))
+    model.to_empty(device=device)
+    for (owner, key), *ties in slots.values():
+        for tensors, name in ties:
+            tensors[name] = owner[key]
+
+
+def _update_sharded_average(average: AveragedModel, model: torch.nn.Module) -> None:
+    """Blend *model* into *average* once every parameter it exposes is its local shard.
+
+    With ``reshard_after_forward=False`` a forward no backward follows leaves FSDP2 modules exposing
+    gathered plain parameters, which the average's shards cannot be blended with. A pending backward
+    gathers them again by itself, and gradients still accumulating are kept.
+    """
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.reshard()
+    type(average).update_parameters(average, model)
+
+
+def _localize_average(average: AveragedModel) -> None:
+    """Keep native averaging semantics while passing only local tensors to foreach kernels."""
+    if _fsdp_imports.is_successful:
+        # torch offers no hook before an update reads the live parameters, and the learner already holds
+        # this instance, so the method is overridden on it. A bound method follows a deepcopy.
+        average.update_parameters = MethodType(_update_sharded_average, average)  # type: ignore[method-assign]
+    if average.avg_fn is not None:
+        fn = average.avg_fn
+
+        def single(a: torch.Tensor, b: torch.Tensor, n: torch.Tensor | int) -> torch.Tensor:
+            value = fn(_local(a), _local(b), n)
+            if isinstance(a, DTensor):
+                return DTensor.from_local(value, a.device_mesh, a.placements, shape=a.shape, stride=a.stride())
+            return value
+
+        average.avg_fn = single
+    else:
+        multi = average.multi_avg_fn or get_swa_multi_avg_fn()
+
+        def blend(a: Any, b: Any, n: torch.Tensor | int) -> None:
+            multi([_local(t) for t in a], [_local(t) for t in b], n)
+
+        average.multi_avg_fn = blend
+
+
+@contextmanager
+def _host_rng(seed: int) -> Iterator[None]:
+    """Isolate host RNGs and reject draws that bypass distributed tensor placement."""
+    python_state = random.getstate()
+    numpy_state = np.random.get_state(legacy=False)
+    try:
+        random.seed(seed)
+        np.random.seed(seed)
+        before = random.getstate(), pickle.dumps(np.random.get_state(legacy=False))
+        yield
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            if before != (random.getstate(), pickle.dumps(np.random.get_state(legacy=False))):
+                raise ValueError(
+                    "Python and NumPy random initialization cannot account for shard placement. "
+                    "Supply a deterministic initializer or use supported DTensor random operations."
+                )
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+
+
+class _InitializationRNG(TorchDispatchMode):
+    """Track random operations even when an initializer supplies a private generator."""
+
+    used = False
+
+    def __torch_dispatch__(
+        self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None
+    ) -> Any:
+        self.used |= torch.Tag.nondeterministic_seeded in func.tags
+        return func(*args, **(kwargs or {}))
+
+
+def _initialize_module(
+    module: torch.nn.Module,
+    initializer: Callable[[torch.nn.Module], object] | None,
+    *,
+    resume: bool,
+    check_rng: bool,
+) -> None:
+    """Initialize direct state after to_empty, except for tensors supplied by a checkpoint."""
+    direct = dict(chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False)))
+    if resume:
+        direct = {k: v for k, v in direct.items() if k in module._non_persistent_buffers_set}
+    if not direct:
+        return
+    versions = {k: v._version for k, v in direct.items()}
+    reset = getattr(module, "reset_parameters", None)
+    with _InitializationRNG() if check_rng else nullcontext() as rng:
+        if callable(reset):
+            reset()
+        random_reset = rng is not None and rng.used
+        if rng is not None:
+            rng.used = False
+        covered = initializer is not None and initializer(module) is True
+    if (random_reset and not covered) or (rng is not None and rng.used):
+        raise ValueError(
+            f"{type(module).__name__} requires random initialization on a mesh without DTensor RNG support. "
+            "Supply a deterministic initializer returning True for the complete direct state or resume."
+        )
+    if covered:
+        return
+    missing = [
+        k for k, v in direct.items() if not callable(reset) or (getattr(module, k) is v and v._version == versions[k])
+    ]
+    if missing:
+        raise ValueError(
+            f"{type(module).__name__} left state {missing} uninitialized after to_empty. "
+            "Implement reset_parameters or supply an initializer returning True for the complete direct state."
+        )
+
+
+@dataclass(kw_only=True)
+class _PreparationMixin:
+    """Prepare models before optimizer construction, compiling the model root by default."""
+
+    device: str
+    compile_kw: Mapping[str, Any] | None = None
+    initializers: Mapping[str, Callable[[torch.nn.Module], Any]] = field(default_factory=dict)
+    resume: bool = False
+    seed: int = 0
+
+    @property
+    def initialization_device(self) -> str:
+        """Sharded strategies defer storage allocation until the placement plan is applied."""
+        return "meta" if isinstance(self, (FullyShardedDataParallelStrategy, TensorParallelStrategy)) else self.device
+
+    @torch.no_grad()
+    def prepare(
+        self, models: Mapping[str, torch.nn.Module], averages: Mapping[str, AveragedModel]
+    ) -> OrderedDict[str, torch.nn.Module]:
+        """Prepare the live and shadow modules together. Only the live models enter DDP."""
+        strategy = cast(DistributedStrategy, self)
+        live = OrderedDict(models)
+        devices = {t.is_meta for m in live.values() for t in chain(m.parameters(), m.buffers())}
+        if len(devices) > 1:
+            raise ValueError("All parameters and buffers must be on meta when using deferred initialization.")
+        deferred = True in devices
+        if not deferred and not self.resume:
+            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                for name, model in live.items():
+                    if name in self.initializers:
+                        model.apply(self.initializers[name])
+            strategy.sync_initial_weights(live)
+        shadows = OrderedDict((f"ema_{name}", average.module) for name, average in averages.items())
+        wrapped = self._wrap_with_shadows(live, shadows)
+        if deferred:
+            self._materialize(wrapped)
+        for name, average in averages.items():
+            average.module = shadows[f"ema_{name}"]
+            if deferred:
+                _to_empty(average, self.device)
+                average.n_averaged.zero_()
+            model = _innermost_module(wrapped[name])
+            if self.initialization_device == "meta":
+                _localize_average(average)
+            _seed_average(name, average.module, model)
+        return wrapped
+
+    def _wrap_with_shadows(
+        self, live: OrderedDict[str, torch.nn.Module], shadows: OrderedDict[str, torch.nn.Module]
+    ) -> OrderedDict[str, torch.nn.Module]:
+        """Match patterns across the full model set and keep DDP off frozen averages."""
+        combined = live | shadows
+        for model in (live if isinstance(self, SingleDeviceStrategy) else combined).values():
+            self.compile(model, self.compile_kw)
+        if isinstance(self, DistributedDataParallelStrategy):
+            if self.sync_batchnorm:
+                shadows.update(_convert_sync_batchnorm(shadows, self.device))
+            wrapped = self.wrap(live)
+        else:
+            if isinstance(self, FullyShardedDataParallelStrategy):
+                wrapped = self.wrap(combined, shadows=frozenset(shadows))
+            else:
+                wrapped = cast(DistributedStrategy, self).wrap(combined)
+            for name in shadows:
+                shadows[name] = wrapped.pop(name)
+        return wrapped
+
+    def _materialize(self, models: Mapping[str, torch.nn.Module]) -> None:
+        """Allocate local shards and use a common seed without changing the training RNG stream."""
+        device = torch.device(self.device)
+        with _host_rng(self.seed), torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            torch.random.default_generator.manual_seed(self.seed)
+            if device.type == "cuda":
+                torch.cuda.manual_seed(self.seed)
+            for name, model in models.items():
+                _to_empty(model, self.device)
+                check_rng = device.type == "cpu" and any(
+                    isinstance(p, DTensor) and p.device_mesh.size() > 1 for p in model.parameters()
+                )
+                for module in reversed(list(model.modules())):
+                    _initialize_module(module, self.initializers.get(name), resume=self.resume, check_rng=check_rng)
 
     @overload
     def compile(self, module: _ModuleT, compile_kw: Mapping[str, Any] | None) -> _ModuleT: ...
@@ -500,7 +802,7 @@ class _CompileMixin:
 
 
 @dataclass(kw_only=True)
-class SingleDeviceStrategy(_CompileMixin, _StateDictMixin):
+class SingleDeviceStrategy(_PreparationMixin, _StateDictMixin):
     """Strategy for single-device training: no wrapping, no cross-rank synchronization."""
 
     device: str
@@ -508,6 +810,13 @@ class SingleDeviceStrategy(_CompileMixin, _StateDictMixin):
 
     local_rank: int = 0
     """Local rank; unused on a single device, accepted for a uniform constructor."""
+
+    def primary(self, action: Callable[[], _R]) -> _R:
+        """Execute the action locally."""
+        return action()
+
+    def barrier(self) -> None:
+        """A single device has no peers to wait for."""
 
     @property
     def data_rank(self) -> int:
@@ -527,6 +836,28 @@ class SingleDeviceStrategy(_CompileMixin, _StateDictMixin):
         """Nothing to synchronize on a single device."""
 
 
+def primary(action: Callable[[], _R]) -> _R:
+    """Run an action on global rank zero and share its small result or error with all ranks."""
+    if not torch.distributed.is_initialized():
+        return action()
+    message: list[Any] = [None, None]
+    if torch.distributed.get_rank() == 0:
+        try:
+            message[0] = action()
+        except Exception as exc:
+            message[1] = f"{type(exc).__name__}: {exc}"
+    torch.distributed.broadcast_object_list(message, src=0)
+    if message[1] is not None:
+        raise RuntimeError(message[1])
+    return message[0]
+
+
+def barrier() -> None:
+    """Wait for all ranks in the active process group."""
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier()
+
+
 class _MultiRankMixin:
     """Behavior shared by the strategies that train across ranks.
 
@@ -535,6 +866,8 @@ class _MultiRankMixin:
     instantiated, since the strategy's constructor arguments come from its result).
     """
 
+    primary = staticmethod(primary)
+    barrier = staticmethod(barrier)
     initial_distributed_env = staticmethod(initial_distributed_env)
 
     _broadcast_on_load = True
@@ -566,15 +899,15 @@ class _MultiRankMixin:
         ``broadcast_from_rank0`` path; optimizer states are object-broadcast here because that path
         cannot infer a device from stateless optimizers such as plain SGD.
         """
-        payload = [None if state is None else {k: v for k, v in state.items() if k != "models"}]
+        payload = [None if state is None else {**state, "models": {name: {} for name in state.get("models", {})}}]
         torch.distributed.broadcast_object_list(payload, src=0)
         shared = payload[0] or {}
         if state is None:
-            return {"models": {}, **shared}
+            return shared
         return state
 
 
-def _convert_module_sync_batchnorm(module: torch.nn.Module) -> torch.nn.Module:
+def _convert_module_sync_batchnorm(module: torch.nn.Module, converted: dict[int, torch.nn.Module]) -> torch.nn.Module:
     """Return *module* with every ``_BatchNorm`` layer that is not already synchronized converted.
 
     Walks the tree instead of handing the root to timm's converter, because that converter is not
@@ -590,15 +923,19 @@ def _convert_module_sync_batchnorm(module: torch.nn.Module) -> torch.nn.Module:
     ``_BatchNorm`` subclasses are still flattened to plain ``SyncBatchNorm``; the off-switch is their
     escape.
     """
-    if isinstance(module, torch.nn.SyncBatchNorm):
-        return module
-    if isinstance(module, _BatchNorm):
-        return convert_sync_batchnorm(module)
-    for name, child in module.named_children():
-        converted = _convert_module_sync_batchnorm(child)
-        if converted is not child:
-            module.add_module(name, converted)
-    return module
+    if id(module) in converted:
+        return converted[id(module)]
+    result = module
+    if isinstance(module, _BatchNorm) and not isinstance(module, torch.nn.SyncBatchNorm):
+        result = timm_layers.convert_sync_batchnorm(module)
+    converted[id(module)] = result
+    if result is module and not isinstance(module, torch.nn.SyncBatchNorm):
+        for name, child in module._modules.items():
+            if child is not None:
+                replacement = _convert_module_sync_batchnorm(child, converted)
+                if replacement is not child:
+                    module.add_module(name, replacement)
+    return result
 
 
 def _convert_sync_batchnorm(
@@ -622,11 +959,12 @@ def _convert_sync_batchnorm(
     """
     if "cpu" in device:
         return models
-    return OrderedDict((n, _convert_module_sync_batchnorm(m)) for n, m in models.items())
+    converted: dict[int, torch.nn.Module] = {}
+    return OrderedDict((n, _convert_module_sync_batchnorm(m, converted)) for n, m in models.items())
 
 
 @dataclass(kw_only=True)
-class DistributedDataParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDictMixin):
+class DistributedDataParallelStrategy(_MultiRankMixin, _PreparationMixin, _StateDictMixin):
     """Strategy wrapping every model in ``DistributedDataParallel``."""
 
     device: str
@@ -804,7 +1142,7 @@ def _parallelize_models(
 
 
 @dataclass(kw_only=True)
-class TensorParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDictMixin):
+class TensorParallelStrategy(_MultiRankMixin, _PreparationMixin, _StateDictMixin):
     """Strategy splitting the matched layers of every model across all ranks (tensor parallelism).
 
     One tensor-parallel group spans the whole world: each rank holds a shard of every matched layer
@@ -873,7 +1211,7 @@ class TensorParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDictMixin):
 
 
 @dataclass(kw_only=True)
-class FullyShardedDataParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDictMixin):
+class FullyShardedDataParallelStrategy(_MultiRankMixin, _PreparationMixin, _StateDictMixin):
     """Strategy sharding every model in place with ``fully_shard`` (FSDP2).
 
     Each model is one communication group by default; ``shard_modules`` splits it into one group per
@@ -919,7 +1257,9 @@ class FullyShardedDataParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDic
                 "(FSDP2) API; the installed torch does not provide torch.distributed.fsdp.fully_shard."
             )
 
-    def wrap(self, models: "OrderedDict[str, torch.nn.Module]") -> "OrderedDict[str, torch.nn.Module]":
+    def wrap(
+        self, models: OrderedDict[str, torch.nn.Module], *, shadows: frozenset[str] = frozenset()
+    ) -> OrderedDict[str, torch.nn.Module]:
         """Shard every model in place with ``fully_shard`` and return the same (now sharded) modules.
 
         With ``shard_modules`` set, the matched submodules are sharded first and the root last: the
@@ -933,9 +1273,11 @@ class FullyShardedDataParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDic
             models = _convert_sync_batchnorm(models, self.device)
         if self._mesh is None:
             self._mesh = _device_mesh(self.device, dp=torch.distributed.get_world_size())
-        return self._shard(models)
+        return self._shard(models, shadows)
 
-    def _shard(self, models: "OrderedDict[str, torch.nn.Module]") -> "OrderedDict[str, torch.nn.Module]":
+    def _shard(
+        self, models: OrderedDict[str, torch.nn.Module], shadows: frozenset[str]
+    ) -> "OrderedDict[str, torch.nn.Module]":
         """Shard *models* over ``self._mesh``: the matched submodules first, then every root.
 
         Split out of :meth:`wrap` so the combination with tensor parallelism can put its own two
@@ -949,10 +1291,11 @@ class FullyShardedDataParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDic
             matched = matched_shard_modules(models, self.shard_modules)
             for name, model in models.items():
                 _check_tied_parameters(model, [path for path, _ in matched[name]])
-            for name in models:
+        for name, model in models.items():
+            kwargs["reshard_after_forward"] = name in shadows or self.reshard_after_forward
+            if self.shard_modules:
                 for _, submodule in reversed(matched[name]):
                     fully_shard(submodule, **kwargs)
-        for model in models.values():
             fully_shard(model, **kwargs)
         return OrderedDict(models)
 
@@ -965,7 +1308,7 @@ class FullyShardedDataParallelStrategy(_MultiRankMixin, _CompileMixin, _StateDic
     def compile(self, module: Callable[_P, _R], compile_kw: Mapping[str, Any] | None) -> Callable[_P, _R]:
         """Compile the submodules the shard globs name, so compile units follow the shard boundaries.
 
-        Named, not yet sharded: compile runs before wrap (ADR-0024), so this walks the plain modules
+        Named, not yet sharded: compile runs before wrap, so this walks the plain modules
         the patterns match and :meth:`wrap` shards exactly those afterwards.
 
         Compiling the root instead would bury the per-block all-gather/reduce-scatter hooks inside one
@@ -1080,7 +1423,9 @@ class FullyShardedTensorParallelStrategy(FullyShardedDataParallelStrategy):
         """The size of the data axis: the world size divided by the tensor-parallel degree."""
         return super().data_world_size // self.tensor_parallel_size
 
-    def wrap(self, models: "OrderedDict[str, torch.nn.Module]") -> "OrderedDict[str, torch.nn.Module]":
+    def wrap(
+        self, models: OrderedDict[str, torch.nn.Module], *, shadows: frozenset[str] = frozenset()
+    ) -> OrderedDict[str, torch.nn.Module]:
         """Parallelize the matched submodules on the model axis, then shard on the data axis.
 
         Raises:
@@ -1095,7 +1440,7 @@ class FullyShardedTensorParallelStrategy(FullyShardedDataParallelStrategy):
             mesh = _device_mesh(self.device, dp=world_size // self.tensor_parallel_size, tp=self.tensor_parallel_size)
             self._tp_mesh, self._mesh = mesh["tp"], mesh["dp"]
         _parallelize_models(models, self._tp_mesh, self.parallel_modules)
-        return self._shard(models)
+        return self._shard(models, shadows)
 
 
 __all__ = [
@@ -1106,8 +1451,10 @@ __all__ = [
     "FullyShardedTensorParallelStrategy",
     "SingleDeviceStrategy",
     "TensorParallelStrategy",
+    "barrier",
     "initial_distributed_env",
     "matched_shard_modules",
+    "primary",
     "split_mixed_param_groups",
     "sync_gate",
 ]

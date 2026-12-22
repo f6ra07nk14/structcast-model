@@ -29,6 +29,7 @@ from structcast_model.keras.trainer import (
     restore_training_state,
 )
 from structcast_model.loggers.base import NullLogger
+from structcast_model.loggers.state_backends import load_checkpoint, save_checkpoint
 from tests import FIXTURES_DIR
 
 CFG_DIR = FIXTURES_DIR / "cfg" / "keras"
@@ -86,9 +87,9 @@ class _RecordingLogger(NullLogger):
         self.states: list[tuple[dict[str, Any], str]] = []
         self.metrics: list[tuple[str, float, int]] = []
 
-    def log_state_dict(self, states: Any, name: str) -> None:
-        """Record the state dictionary and the name it is saved under."""
-        self.states.append((dict(states), name))
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        """Capture both payloads while the staged files still exist."""
+        self.states.append((load_checkpoint(directory, orbax=False), reference))
 
     def log_metric(self, name: str, value: float, step: int) -> None:
         """Record a logged best value."""
@@ -117,7 +118,7 @@ def test_the_saver_writes_one_resumable_state_per_epoch(make_learner: Callable[.
 
     _trainer(make_learner(), [saver]).fit(epochs=2)
 
-    assert [name for _, name in recorder.states] == ["training_state", "training_state"]
+    assert len({reference for _, reference in recorder.states}) == 2
     states, _ = recorder.states[-1]
     assert sorted(states) == ["grad_scalers", "meta", "models", "optimizers"]
     assert states["grad_scalers"] == {}
@@ -132,25 +133,21 @@ def test_the_saver_writes_one_resumable_state_per_epoch(make_learner: Callable[.
     assert list(states["optimizers"]) == ["optimizer"]
 
 
-def test_the_best_criterion_saves_the_models_alone(make_learner: Callable[..., Any]) -> None:
-    """Best-value weights are for inference, so they carry no optimizer state and no counters.
-
-    The twin of the flax and torch artifacts, down to the nesting: a consumer reading best weights
-    across frameworks must not have to strip a Keras-only wrapper key first.
-    """
+def test_the_best_criterion_references_the_shared_epoch_checkpoint(make_learner: Callable[..., Any]) -> None:
+    """An improvement must reference the same weights saved for resume."""
     recorder = _RecordingLogger()
-    monitors = KerasBestCriterion.from_criteria(
-        [], ["loss"], ["loss"], logger=recorder, strategy=KerasDistributedStrategy()
-    )
+    monitors = KerasBestCriterion.from_criteria([], ["loss"], ["loss"], logger=recorder)
 
     assert [(monitor.target, monitor.mode) for monitor in monitors] == [("loss", "min")]
 
-    _trainer(make_learner(), list(monitors)).fit(epochs=1)
+    saver = KerasTrainingStateSaver(logger=recorder, strategy=KerasDistributedStrategy(), bests=monitors)
+    _trainer(make_learner(), [*monitors, saver]).fit(epochs=1)
 
     assert [(name, step) for name, _, step in recorder.metrics] == [("best_loss", 1)]
-    payload, name = recorder.states[0]
-    assert name == "best_loss"
-    assert list(payload) == ["model"]
+    (checkpoint,) = recorder.states
+    payload, reference = checkpoint
+    assert monitors[0].reference == reference
+    assert list(payload["models"]) == ["model"]
 
 
 class _StateLogger(NullLogger):
@@ -160,10 +157,13 @@ class _StateLogger(NullLogger):
         """Remember the state to hand back."""
         self.state = state
 
-    # `Any`, not `dict[str, Any]`: `NullLogger` fetches nothing and narrows the return to None.
-    def fetch_training_state(self, reference: str) -> Any:
-        """Return the prepared state whatever the reference is."""
-        return self.state
+    def download_checkpoint(self, reference: str, directory: Path) -> Path:
+        """Download a checkpoint with the saved state under test."""
+        save_checkpoint(directory, self.state, orbax=False)
+        (directory / "manifest.json").write_text(
+            '{"bests": [], "format": "npz", "weights": "weights.npz", "resume": "resume.npz"}'
+        )
+        return directory
 
 
 def _saved_state(learner: Any, **meta: Any) -> dict[str, Any]:
@@ -192,8 +192,7 @@ def test_restoring_continues_the_run_the_saved_state_left_off(make_learner: Call
 
     The counters matter as much as the weights: they are what the optimizer's schedule, its
     accumulation window and every `on_update` consumer are indexed by, so a run that restored the
-    weights alone would take its next step as if it were the first -- the saved-but-never-restored
-    hole `docs/adr/0018` closes.
+    weights alone would take its next step as if it were the first.
     """
     recorder = _RecordingLogger()
     trained = make_learner()
@@ -221,7 +220,7 @@ def test_restoring_rebaselines_the_update_detection_of_a_windowed_learner(
     """The first post-resume step of a mid-window run must not misfire `has_updated`.
 
     The `updates` count self-restores through the optimizer counter the state round-trips, so the
-    resume path seeds `steps` and re-baselines the cached last read instead (`docs/adr/0018`). A
+    resume path seeds `steps` and re-baselines the cached last read instead. A
     skipped re-baseline would leave the fresh baseline at zero, and the first delta against the
     restored count would report an update no step landed.
     """
@@ -261,7 +260,7 @@ def test_a_state_written_on_another_keras_backend_is_refused(make_learner: Calla
     """Backends are not interchangeable mid-run, and the arrays alone cannot tell them apart.
 
     Normalization statistics and RNG trajectories are not verified equivalent across the Keras
-    backends (`docs/adr/0016`), so a state written on one must not quietly continue on another --
+    backends, so a state written on one must not quietly continue on another --
     and nothing is assigned before the check, so a refused resume leaves the fresh run untouched.
     """
     learner = make_learner()
@@ -287,7 +286,7 @@ def test_an_optimizer_rebuilt_differently_warns_naming_the_segment(
 
     The learner rebuilds its optimizer from the configuration, so a swapped schedule restores
     cleanly and continues the new one from the old step count: the loader says so rather than
-    refusing, per `docs/adr/0015`.
+    refusing.
     """
     learner = make_learner()
     state = _saved_state(learner, optimizer_hashes={"optimizer": "saved-digest"})
@@ -337,3 +336,68 @@ def test_a_state_missing_a_live_variable_is_refused(make_learner: Callable[..., 
 
     with pytest.raises(ValueError, match="holds no value for"):
         _restore(learner, state)
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [lambda value: value.astype("float16"), lambda value: np.concatenate([value, value])],
+    ids=["dtype", "shape"],
+)
+def test_a_value_that_does_not_fit_its_variable_is_refused_before_anything_is_assigned(
+    make_learner: Callable[..., Any], corrupt: Callable[[np.ndarray], np.ndarray]
+) -> None:
+    """Every saved value is checked against its variable before the first one is written.
+
+    The bias is assigned after the kernel, so a restore that checked each value only as it assigned
+    it would refuse the bias with the kernel already overwritten -- or, for a narrower dtype, not
+    refuse it at all and cast it silently. Either way the run would hold half a checkpoint.
+    """
+    state = _saved_state(make_learner())
+    learner = make_learner(seed=7)
+    kernel, bias = learner.models["model"].variables
+    *parents, leaf = bias.path.split("/")
+    branch = state["models"]["model"]
+    for part in parents:
+        branch = branch[part]
+    branch[leaf] = corrupt(branch[leaf])
+    before = np.asarray(keras.ops.convert_to_numpy(kernel.value)).copy()
+
+    with pytest.raises(ValueError, match="Checkpoint shape or dtype differs"):
+        _restore(learner, state)
+
+    np.testing.assert_array_equal(keras.ops.convert_to_numpy(kernel.value), before)
+
+
+def test_a_state_resumes_when_the_backend_stores_another_dtype_than_declared() -> None:
+    """A run must be able to resume from the checkpoint it wrote itself.
+
+    JAX stores a variable declared float64 as float32 unless x64 is enabled, so the state holds
+    float32: compared with the declaration, it would be refused only once the run needs it back. The
+    other backends store float64 as declared and must accept it just the same.
+    """
+    strategy = KerasDistributedStrategy()
+
+    def build() -> Any:
+        keras.backend.clear_session()
+        return keras.Sequential([keras.Input((4,)), keras.layers.Dense(2, dtype="float64")])
+
+    trained = build()
+    state = strategy.state_dict({"model": trained})
+    resumed = build()
+    strategy.load_state_dict({"model": resumed}, {}, None, state)
+
+    for restored, original in zip(resumed.variables, trained.variables, strict=True):
+        assert restored.dtype == "float64"
+        np.testing.assert_array_equal(keras.ops.convert_to_numpy(restored), keras.ops.convert_to_numpy(original))
+
+
+def test_missing_optimizer_leaves_live_model_untouched(make_learner: Callable[..., Any]) -> None:
+    """Refusing a partial checkpoint must not partially restore the weights."""
+    state = _saved_state(make_learner())
+    state["optimizers"].clear()
+    learner = make_learner(seed=7)
+    weight = learner.models["model"].variables[0]
+    before = keras.ops.convert_to_numpy(weight).copy()
+    with pytest.raises(ValueError, match="optimizer"):
+        _restore(learner, state)
+    np.testing.assert_array_equal(before, keras.ops.convert_to_numpy(weight))

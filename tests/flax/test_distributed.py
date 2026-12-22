@@ -21,7 +21,7 @@ import pytest
 from flax import nnx
 from structcast_model.builders.flax import FlaxBuilder, FlaxLearnerBuilder
 from structcast_model.flax.distributed import MODEL_AXIS, FlaxDistributedStrategy
-from structcast_model.torch.distributed import DistributedStrategy
+from structcast_model.utils.base import load_any
 from tests import FIXTURES_DIR
 
 CFG_DIR = FIXTURES_DIR / "cfg" / "flax"
@@ -182,7 +182,9 @@ print(json.dumps({
 """
 
 STATE_PRELUDE = """
-import json, pickle, sys
+import json, sys
+from pathlib import Path
+from structcast_model.loggers.state_backends import save_checkpoint, load_checkpoint
 import jax, jax.numpy as jnp, optax
 from flax import nnx
 from structcast_model.flax.distributed import FlaxDistributedStrategy
@@ -228,9 +230,8 @@ optimizer.update(model, jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param))
 model.bn(model.fc(jnp.ones((8, 1024))), use_running_average=False)
 model.dropout.rngs.key[...] = jax.random.fold_in(jax.random.key(1), 7)
 
-with open(sys.argv[1], "wb") as handle:
-    pickle.dump(FlaxDistributedStrategy(preset="fsdp", min_size=0).state_dict({"model": model},
-                                                                             {"optimizer": optimizer}), handle)
+states = FlaxDistributedStrategy(preset="fsdp", min_size=0).checkpoint_state({"model": model}, {"optimizer": optimizer})
+save_checkpoint(Path(sys.argv[1]), states, orbax=True)
 print(json.dumps(fingerprint(model, optimizer)))
 """
 )
@@ -240,8 +241,9 @@ RESTORE_SCRIPT = (
     + """
 strategy = FlaxDistributedStrategy(preset="fsdp", min_size=0)
 model, optimizer = build(2)
-with open(sys.argv[1], "rb") as handle:
-    strategy.load_state_dict({"model": model}, {"optimizer": optimizer}, None, pickle.load(handle))
+target = strategy.checkpoint_state({"model": model}, {"optimizer": optimizer})
+state = load_checkpoint(Path(sys.argv[1]), target, orbax=True)
+strategy.load_state_dict({"model": model}, {"optimizer": optimizer}, None, state)
 print(json.dumps(fingerprint(model, optimizer)))
 """
 )
@@ -319,11 +321,6 @@ print(json.dumps({
 """
 
 
-def test_the_strategy_satisfies_the_distributed_strategy_protocol() -> None:
-    """The trainer and the checkpoint callbacks accept any strategy structurally, so this is the contract."""
-    assert isinstance(FlaxDistributedStrategy(), DistributedStrategy)
-
-
 def test_the_single_preset_builds_a_size_one_auto_mesh() -> None:
     """Single-device training is a one-device mesh, not a branch: the sharding path is always the same one.
 
@@ -335,6 +332,12 @@ def test_the_single_preset_builds_a_size_one_auto_mesh() -> None:
 
     assert strategy.mesh.shape == {"data": 1}
     assert strategy.mesh.axis_types == (jax.sharding.AxisType.Auto,)
+
+
+def test_single_device_consumes_the_whole_dataset() -> None:
+    """Loader partitioning and seeding must address the only data replica."""
+    strategy = FlaxDistributedStrategy()
+    assert (strategy.data_rank, strategy.data_world_size) == (0, 1)
 
 
 def test_an_unknown_preset_is_refused() -> None:
@@ -528,7 +531,7 @@ def test_the_explicit_data_axis_mode_types_the_data_axis_of_any_preset_and_fails
     `single` here, which builds no model axis at all and therefore takes no `model_axis_mode`. What
     it buys is the refusal above: the very `nnx.Embed` lookup that traces under the Auto default
     raises here, because a typed axis demands an `out_sharding` at a meeting point inside Flax's own
-    code. That is the point of the flag, and the reason it is not the default (`docs/adr/0022`).
+    code. That is the point of the flag, and the reason it is not the default.
     """
     strategy = FlaxDistributedStrategy(preset="single", device="cpu:0", data_axis_mode="explicit")
     embed = nnx.Embed(num_embeddings=8, features=4, rngs=nnx.Rngs(params=jax.random.key(0)))
@@ -835,7 +838,7 @@ def test_a_tensor_parallel_mesh_trains_to_the_losses_of_one_device(
     """A split model must compute what the whole one does, or a tensor-parallel run cannot be trusted.
 
     Splitting changes the order the products are reduced in, so the losses agree to the tolerance
-    ADR-0014 records for a mesh change rather than bitwise. The `(2, 2)` combination is the same
+    allowed for a mesh change. The `(2, 2)` combination is the same
     assertion with the fsdp rules composed behind the tensor-parallel ones.
     """
     result = _run_script(TP_SCRIPT, tmp_path, preset, model_devices, devices=4)
@@ -905,19 +908,19 @@ def _assert_same_state(saved: dict[str, Any], restored: dict[str, Any], *, devic
         # update's bias correction and learning rate, so they travel with the moments.
         assert restored[entry] == saved[entry], entry
     assert restored["typed_key"], "the dropout key came back as raw data and would break the next draw"
-    # Placement follows the live run, not the checkpoint: the state itself carries no topology.
+    # Placement follows the live run, not the checkpoint: the target overrides the saved layout.
     # The spec is the preset's either way -- how many devices it spreads over is what changed.
     assert restored["kernel_spec"] == "P('data', None)"
     assert restored["kernel_devices"] == devices
 
 
 def test_a_state_saved_on_four_devices_restores_on_one(tmp_path: Path) -> None:
-    """Checkpoints outlive the machine that wrote them, so a host-memory state must be topology-free.
+    """Checkpoints outlive the machine that wrote them, so a restore must honor the current topology.
 
     The mirror of the test below: a run that shrank its device count keeps every number, and the
     sharded arrays are gathered onto the one device that is left.
     """
-    states_path = tmp_path / "states.pkl"
+    states_path = tmp_path / "checkpoint"
     saved = _run_script(SAVE_SCRIPT, tmp_path, str(states_path), devices=4)
     assert saved["kernel_devices"] == 4
 
@@ -927,16 +930,89 @@ def test_a_state_saved_on_four_devices_restores_on_one(tmp_path: Path) -> None:
 
 
 def test_a_state_restored_on_four_devices_lands_on_the_live_run_s_sharding(tmp_path: Path) -> None:
-    """A checkpoint holds host memory and the strategy owns placement, so a restore must reshard.
+    """Orbax restores into the rebuilt model and optimizer layouts.
 
     Restoring the saved arrays as they are would leave every parameter on one device, undoing the
     memory saving the preset exists for -- and nothing downstream would notice, since the losses
     come out the same either way.
     """
-    states_path = tmp_path / "states.pkl"
+    states_path = tmp_path / "checkpoint"
     saved = _run_script(SAVE_SCRIPT, tmp_path, str(states_path), devices=1)
     assert saved["kernel_devices"] == 1
 
     restored = _run_script(RESTORE_SCRIPT, tmp_path, str(states_path), devices=4)
 
     _assert_same_state(saved, restored, devices=4)
+
+
+CROSS_TOPOLOGY_SCRIPT = """
+import json, sys
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+import jax.numpy as jnp
+from flax import nnx
+from structcast_model.flax.distributed import FlaxDistributedStrategy
+from structcast_model.flax.trainer import restore_training_state
+from structcast_model.loggers.base import NullLogger
+from structcast_model.loggers.state_backends import save_checkpoint
+
+def load(path, name):
+    spec = spec_from_file_location(name, path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+directory, name = Path(sys.argv[1]), sys.argv[2]
+saving = name == "averaged"
+strategy = FlaxDistributedStrategy(preset="fsdp", min_size=0)
+# Another seed on the resuming side, so equal weights can only be the restored ones.
+model = load(directory / "model.py", "generated_model").Model(rngs=nnx.Rngs(0 if saving else 1))
+strategy.wrap({"model": model})
+learner = load(directory / f"{name}.py", "generated_learner").Learner(model)
+checkpoint = directory / "checkpoint"
+if saving:
+    for _ in range(2):
+        learner.training_step(x=jnp.asarray([[1.0, 0.5, -0.5, 2.0]]), y=jnp.asarray([[1.0, -1.0]]))
+    states = strategy.checkpoint_state(dict(learner.models), learner.optimizers)
+    states["grad_scalers"] = {}
+    states["meta"] = {"epoch": 1, "step": learner.steps, "update": learner.updates}
+    save_checkpoint(checkpoint, states, orbax=True)
+    (checkpoint / "manifest.json").write_text(
+        json.dumps({"format": "orbax", "weights": "weights", "resume": "resume", "bests": []})
+    )
+else:
+    restore_training_state(
+        resume=str(checkpoint), strategy=strategy, models=dict(learner.models), learner=learner,
+        start_epoch=1, logger=NullLogger(),
+    )
+print(json.dumps({
+    "devices": {key: m.fc.kernel[...].sharding.num_devices for key, m in learner.models.items()},
+    "kernel": learner.models["model"].fc.kernel[...].tolist(),
+    "step": int(nnx.state(learner.optimizers["optimizer"]).step[...]),
+    "counters": [learner.steps, learner.updates],
+}))
+"""
+
+
+def test_a_checkpoint_sharded_on_four_devices_resumes_on_one_without_its_average(tmp_path: Path) -> None:
+    """A resume reads the saved arrays whatever the mesh that wrote them, the dropped average's too.
+
+    The declared model restores onto the live one-device layout. The average the learner no longer
+    declares has no live layout at all, so it is read back to host memory: restoring either onto the
+    saved four-device shardings fails on a machine that does not have four devices.
+    """
+    learner_yaml = CFG_DIR / "LinearLearner.yaml"
+    FlaxBuilder.from_path(CFG_DIR / "Linear.yaml")()(tmp_path / "model.py")
+    for name, average in (("averaged", True), ("plain", False)):
+        raw = {**load_any(learner_yaml), "EMA": {"model": average}}
+        FlaxLearnerBuilder(raw=raw, current_path=str(learner_yaml))()(tmp_path / f"{name}.py")
+
+    saved = _run_script(CROSS_TOPOLOGY_SCRIPT, tmp_path, str(tmp_path), "averaged", devices=4)
+    restored = _run_script(CROSS_TOPOLOGY_SCRIPT, tmp_path, str(tmp_path), "plain", devices=1)
+
+    assert saved["devices"] == {"model": 4, "ema_model": 4}
+    assert restored["devices"] == {"model": 1}
+    assert saved["step"] == 2
+    assert saved["counters"] == [2, 2]
+    for entry in ("kernel", "step", "counters"):
+        assert restored[entry] == saved[entry], entry

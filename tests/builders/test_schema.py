@@ -12,6 +12,7 @@ from structcast_model.builders.keras import KerasUserDefinedLearner
 from structcast_model.builders.schema import (
     LayerBehavior,
     LearnerBehavior,
+    Parameters,
     Template,
     TemplateLayer,
     TemplateLearner,
@@ -331,7 +332,7 @@ def test_user_defined_learner_rejects_torch_only_accumulate_gradients() -> None:
     """Keras and flax templates must reject ACCUMULATE_GRADIENTS, which is torch-only now.
 
     The other backends declare the accumulation window through their optimizer -- keras via the
-    optimizer's `gradient_accumulation_steps` kwarg, flax via `optax.MultiSteps` (docs/adr/0017) --
+    optimizer's `gradient_accumulation_steps` kwarg, flax via `optax.MultiSteps` --
     so a template still carrying the key must fail with pydantic's extra-forbidden error instead of
     validating and silently training without accumulation.
     """
@@ -664,3 +665,13 @@ def test_user_defined_layer_input_shapes_round_trip() -> None:
         "x": (3, 224, 224),
         "aux": {"m": {"_SHAPE_": (4,), "_DTYPE_": "int32"}},
     }
+
+
+def test_shared_overrides_reach_all_sizes_and_cannot_be_declared_as_defaults() -> None:
+    """An override must use the group that declared the setting."""
+    base = Parameters.model_validate({"SHARED": {"dtype": None}, "DEFAULT": {"size": "tiny"}, "tiny": {"depth": 2}})
+    merged = base.merge({"SHARED": {"dtype": "bfloat16"}, "tiny": {"depth": 1}})
+    assert merged.template_kwargs["tiny"] == {"depth": 1, "dtype": "bfloat16"}
+    assert merged.template_kwargs["default"] == {"size": "tiny", "dtype": "bfloat16"}
+    with pytest.raises(ValidationError, match="Duplicate keys"):
+        base.merge({"DEFAULT": {"dtype": "bfloat16"}})

@@ -17,6 +17,7 @@ from structcast.utils.base import resolve_address
 
 from structcast_model.builders.constants import BOUND_CALLABLE_PREFIX, FILE_IMPORT_PREFIX
 from structcast_model.builders.schema import SPEC_EVAL
+from structcast_model.utils.base import unique
 
 _MODULE_LEVEL_NAME = re_compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 """A resolved expression that is nothing but a name: everything `_resolve` names lives at module level."""
@@ -52,19 +53,20 @@ def _literal_arguments(rendered: str) -> bool:
     return True
 
 
-def statement_names(line: str) -> tuple[set[str], set[str]]:
-    """Return the (loaded, stored) variable names of one generated statement."""
-    loads: set[str] = set()
-    stores: set[str] = set()
-    for node in ast.walk(ast.parse(line.strip())):
-        if isinstance(node, ast.Name):
-            (stores if isinstance(node.ctx, ast.Store) else loads).add(node.id)
+def statement_names(line: str) -> tuple[list[str], list[str]]:
+    """Return the (loaded, stored) variable names of one generated statement, each once, in order of appearance.
+
+    The builders emit the parameters, returns and unpacking of the generated flows in this order, so it
+    follows the statement -- and the YAML it is rendered from -- rather than the breadth-first order of
+    `ast.walk` or the order of a set, which follows `PYTHONHASHSEED`.
+    """
+    names = sorted(
+        (node for node in ast.walk(ast.parse(line.strip())) if isinstance(node, ast.Name)),
+        key=lambda node: (node.lineno, node.col_offset),
+    )
+    loads = unique([node.id for node in names if not isinstance(node.ctx, ast.Store)])
+    stores = unique([node.id for node in names if isinstance(node.ctx, ast.Store)])
     return loads, stores
-
-
-def stored_names(output: str) -> list[str]:
-    """Return the variable names one flow step assigns, unpacking the `(a, b)` form of a multi-output step."""
-    return [name.strip() for name in output.strip("()").split(",") if name.strip()]
 
 
 def resolve_object(imports: defaultdict[str, set[str | None]], pattern: ObjectPattern) -> tuple[str, str]:
@@ -225,7 +227,7 @@ def resolve_getter(imports: defaultdict[str, set[str | None]], spec: Any, variab
     return _getter(spec, variable)
 
 
-__all__ = ["optimizer_hash", "resolve_getter", "resolve_object", "statement_names", "stored_names"]
+__all__ = ["optimizer_hash", "resolve_getter", "resolve_object", "statement_names"]
 
 if not TYPE_CHECKING:
     import sys

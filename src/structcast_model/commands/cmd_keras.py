@@ -14,6 +14,7 @@ from structcast.utils.base import dump_yaml_to_string
 from typer import Argument, Option, Typer
 
 import structcast_model as scm
+from structcast_model.checkpoints import loading
 import structcast_model.commands.shared_args as scm_args
 from structcast_model.commands.utils import (
     check_gpu_memory_fraction,
@@ -26,6 +27,7 @@ from structcast_model.commands.utils import (
 )
 import structcast_model.keras as scm_keras
 import structcast_model.loggers as scm_loggers
+from structcast_model.loggers.state_backends import orbax_weights_to_numpy
 
 if TYPE_CHECKING:
     import jax
@@ -92,6 +94,23 @@ compile_pattern: dict[str, Any] | None = scm_args.compile_option(
     "the tensorflow step and both eager paths do advance them; the work timed is the same either way.",
 )
 train_compile_pattern: dict[str, Any] | None = scm_args.compile_option(COMPILE_API, tail=COMPILE_TAIL)
+
+
+@app.command()
+def export(source: Path = scm_args.checkpoint_source, destination: Path = scm_args.export_destination) -> None:
+    """Export a completed checkpoint's inference weights as a named-model NumPy archive."""
+    if destination.suffix != ".npz":
+        raise ValueError("The Keras export destination must end in .npz.")
+    if destination.exists():
+        raise FileExistsError(destination)
+    backend = scm_loggers.KerasStateBackend()
+    with loading(scm_loggers.NullLogger(), str(source), (), formats=("npz", "orbax")) as (directory, storage):
+        weights = (
+            orbax_weights_to_numpy(directory / "weights" / "models")
+            if storage == "orbax"
+            else backend.load(directory / "weights.npz")["models"]
+        )
+        backend.save(weights, destination.parent, destination.stem)
 
 
 @creator.command(name="model")
@@ -289,7 +308,7 @@ def _cap_torch_gpu_memory(backend: str, fraction: float | None) -> None:
 
 
 def _mixed_precision_policy(factory: Any) -> str | None:
-    """Return the global policy the generated learner asks for, or None for a plain run.
+    """Set and return the global policy the generated learner asks for, or None for a plain run.
 
     The factory this reads is the generated class itself, which carries the two constants as class
     attributes: the policy has to be set before the models the learner is built over exist, and a
@@ -300,7 +319,10 @@ def _mixed_precision_policy(factory: Any) -> str | None:
     enabled = raw if isinstance(raw, bool) else isinstance(raw, Mapping)
     if not enabled:
         return None
-    return f"mixed_{factory.MIXED_PRECISION_TYPE}"
+    policy = f"mixed_{factory.MIXED_PRECISION_TYPE}"
+    print(f'Setting the global mixed precision policy to "{policy}"...')
+    keras.mixed_precision.set_global_policy(policy)
+    return policy
 
 
 def _optimizer_hashes(learner: object) -> Mapping[str, str]:
@@ -341,9 +363,7 @@ def _build_callbacks(
     provider: "scm.SimpleDataProvider",
     strategy: "scm_keras.KerasDistributedStrategy",
     outputs: list[str],
-    higher_criteria: list[str],
-    lower_criteria: list[str],
-    save_criteria: list[str],
+    bests: "list[scm_keras.KerasBestCriterion]",
     logger: "scm_loggers.Logger",
     ci: bool,
     extra_meta: Mapping[str, object],
@@ -354,10 +374,7 @@ def _build_callbacks(
     every rank -- they read the state through the strategy -- and only the main rank holds a real
     logger, so only it writes anything. The display is the main rank's alone, one per run.
     """
-    saver = scm_keras.KerasTrainingStateSaver(logger=logger, strategy=strategy, extra_meta=extra_meta)
-    bests = scm_keras.KerasBestCriterion.from_criteria(
-        higher_criteria, lower_criteria, save_criteria, logger=logger, strategy=strategy
-    )
+    saver = scm_keras.KerasTrainingStateSaver(logger=logger, strategy=strategy, extra_meta=extra_meta, bests=bests)
     display: list[object] = []
     if strategy.is_main:
         display.append(
@@ -370,7 +387,7 @@ def _build_callbacks(
                 validation_criteria=[f"{trainer.validation_prefix}{name}" for name in outputs],
             )
         )
-    trainer.callbacks = [*display, logger, saver, *bests]
+    trainer.callbacks = [*display, logger, *bests, saver]
 
 
 @app.command()
@@ -460,9 +477,7 @@ def train(  # noqa: PLR0913, PLR0917
     device = scm_keras.get_keras_device(device)
     with _compile_choice(backend, compile_pattern):
         factory = instantiate_object(learner_pattern)
-        if (policy := _mixed_precision_policy(factory)) is not None:
-            print(f'Setting the global mixed precision policy to "{policy}"...')
-            keras.mixed_precision.set_global_policy(policy)
+        policy = _mixed_precision_policy(factory)
         strategy = _resolve_strategy(strategy_pattern, device)
         models: OrderedDict[str, Any] = OrderedDict()
         declared: dict[str, Any] = {}
@@ -494,9 +509,11 @@ def train(  # noqa: PLR0913, PLR0917
         print(f"Validation dataset size: {provider.validation_steps} steps.")
     logger = _build_logger(logger_name, experiment, strategy.is_main)
     optimizer_hashes = _optimizer_hashes(learner)
+    bests = scm_keras.KerasBestCriterion.from_criteria(higher_criteria, lower_criteria, save_criteria, logger=logger)
     if resume is not None:
         start_epoch = scm_keras.restore_training_state(
             resume=resume,
+            bests=bests,
             strategy=strategy,
             models=models,
             learner=learner,
@@ -515,9 +532,7 @@ def train(  # noqa: PLR0913, PLR0917
         provider=provider,
         strategy=strategy,
         outputs=outputs,
-        higher_criteria=higher_criteria,
-        lower_criteria=lower_criteria,
-        save_criteria=save_criteria,
+        bests=bests,
         logger=logger,
         ci=ci,
         extra_meta={"seed": seed, "config_hash": config_digest, "optimizer_hashes": dict(optimizer_hashes)},

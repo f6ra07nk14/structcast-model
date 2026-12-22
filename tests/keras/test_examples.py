@@ -760,7 +760,7 @@ def test_the_hand_written_learner_satisfies_the_trainer_protocol() -> None:
 
 
 def test_the_hand_written_learner_counts_the_applies_its_optimizer_reports() -> None:
-    """`updates` is read back off the optimizer, not incremented next to it (`docs/adr/0019`).
+    """`updates` is read back off the optimizer, not incremented next to it.
 
     An optimizer accumulating over a window applies on every second step here, and the learner has
     to report that without a line of its own changing -- which is exactly what a hand-written

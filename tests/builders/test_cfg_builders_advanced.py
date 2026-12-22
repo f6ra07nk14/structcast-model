@@ -266,17 +266,15 @@ def test_learner_accumulate_gradients_stored() -> None:
 
 
 def test_learner_accumulate_gradients_script_patterns() -> None:
-    """Script scales only the backward pass, keeps the need_update guard, and counts on the learner.
-
-    `_steps` is incremented before the gate reads it, so `self._steps % 4` is true on the 4th call of
-    every window: the applies land at steps 4, 8, 12, each over exactly four micro-batches.
-    """
+    """Use the steps since restore to trigger the first apply after a full window."""
     params = {"DEFAULT": {"accumulate_gradients": 4}}
     script = TorchLearnerBuilder.from_path(LEARNER_YAML)(parameters=params).scripts[0]
     assert "(ce_loss / 4).backward()" in script
     assert "if __need_update__:" in script
-    assert "__need_update__ = self._steps % 4 == 0" in script
-    assert script.index("self._steps += 1") < script.index("__need_update__ = self._steps % 4 == 0")
+    assert "__need_update__ = (self._steps - self._accumulation_start) % 4 == 0" in script
+    assert script.index("self._steps += 1") < script.index(
+        "__need_update__ = (self._steps - self._accumulation_start) % 4 == 0"
+    )
     assert "self._updates += 1" in script
     assert "self._has_updated = __need_update__" in script
     # The intent-vs-detection note belongs where a reader of the generated learner meets the flag.
@@ -479,7 +477,7 @@ def test_learner_full_combo_accumulate_clip_mp() -> None:
     assert "optimizer_grad_scaler.unscale_(optimizer)" in script
     assert "dispatch_clip_grad" in script
     assert "if __need_update__:" in script
-    assert "__need_update__ = self._steps % 4 == 0" in script
+    assert "__need_update__ = (self._steps - self._accumulation_start) % 4 == 0" in script
 
 
 # ---------------------------------------------------------------------------
@@ -498,20 +496,16 @@ def _ema_script(**ema: Any) -> str:
 
 
 def test_learner_emits_the_average_over_the_module_a_wrapper_holds() -> None:
-    """An `AveragedModel` copies what it is given, and the models reach the learner already wrapped.
+    """An `AveragedModel` copies the live model before any sharding or optimizer construction.
 
-    Copying the DDP wrapper is not possible at all, and averaging is meant to happen over the weights
-    either way, so the average is built over what the wrapper holds. `multi_avg_fn` is what makes it
-    exponential: without it torch averages every Update equally, which is a different feature under
-    the same key. The build stays sharding-aware where it cannot work -- a DTensor parameter list is
-    one FSDP2 refuses to copy and one the averaging kernel refuses to blend -- and the average is
-    never trained, so it is put in eval mode once (`docs/adr/0021`).
+    Use the inner module for DDP and blend local weights with the supplied averaging function.
     """
     script = _ema_script()
 
     assert 'if any(type(p).__name__ == "DTensor" for p in model.parameters()):' in script
     assert "which an AveragedModel cannot average" in script
-    assert "torch._foreach_lerp_" in script
+    assert script.index("ema_model = torch.optim.swa_utils.AveragedModel") < script.index("__strategy__.prepare")
+    assert script.index("__strategy__.prepare") < script.index("get_named_parameters")
     assert (
         f"ema_model = torch.optim.swa_utils.AveragedModel({UNWRAPPED}, "
         "multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(0.999))"
@@ -654,3 +648,11 @@ def test_learner_rejects_a_flow_segment_no_later_code_reads() -> None:
     with pytest.raises(SpecError, match="produces no value any later code needs"):
         # `scripts` is a cached property: binding it is what runs the emission being rejected here.
         _ = TorchLearnerBuilder(raw=raw)().scripts
+
+
+def test_nested_output_cannot_overwrite_a_torch_model() -> None:
+    """Detect nested shadowing before the generated learner starts training."""
+    raw = load_any(LEARNER_YAML)
+    raw["LEARNERS"][0]["FLOW"].append(["eval: ((image, image), image)", [["first", "model"], "last"], None])
+    with pytest.raises(SpecError, match='stores "model"'):
+        _ = TorchLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts

@@ -1,5 +1,9 @@
 # The Learner owns the training counters
 
+> **Amendment, 2026-12-21.** Torch retains global step and update totals across restarts. The generated
+> learner records the restored step as the start of a new accumulation window because the
+> checkpoint omits unfinished gradients.
+
 > **Superseded in part by ADR-0019.** The flax host-side post-step delta read moves inside the
 > traced step (first optimizer only), flax `restore_counters` now seeds both counters from meta,
 > and the keras detection reads the public `iterations` property instead of the private raw
@@ -44,7 +48,8 @@ must count it. Only the learner sees every `training_step` call.
 `updates` and `has_updated` come from wherever the apply decision actually lives:
 
 - **torch** — the learner's own gate arithmetic, moved inside `training_step`: increment
-  `self._steps`, gate on `self._steps % k == 0`, so the apply lands on calls `k`, `2k`, ... (this
+  `self._steps`, gate on `(self._steps - self._accumulation_start) % k == 0`, so the apply lands on calls
+  `k`, `2k`, ... since launch or resume (this
   entry first kept the `+ 1` of the pre-increment clock, `(self._steps + 1) % k`, which closed every
   window one call early; see the amendment to ADR-0017). `GradScaler` skips keep the intent
   semantics ADR-0017 accepted for torch: the gate reports that an apply was attempted, not that the

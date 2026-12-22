@@ -53,34 +53,31 @@ def _axis_type(mode: str) -> jax.sharding.AxisType:
     return jax.sharding.AxisType.Explicit if mode == "explicit" else jax.sharding.AxisType.Auto
 
 
-def _to_host(value: ArrayLike) -> ArrayLike:
-    """Copy one state leaf to host memory, typed RNG keys as their raw key data."""
+def _key_data(value: ArrayLike) -> ArrayLike:
+    """Expose typed RNG keys as arrays that retain their sharding."""
     if not isinstance(value, jax.Array):
         return value
     if jnp.issubdtype(value.dtype, jax.dtypes.prng_key):
         value = jax.random.key_data(value)
-    return np.asarray(value)
+    return value
 
 
-def _from_host(live: ArrayLike, saved: ArrayLike) -> ArrayLike:
+def _restore_leaf(live: ArrayLike, saved: ArrayLike) -> ArrayLike:
     """Restore one state leaf, placed on the sharding and dtype the live array currently has.
 
-    Taking the placement from the live object is what makes a checkpoint topology-independent: the
-    saved arrays are host numpy, so a state saved on four devices loads onto one and back.
+    The saved values can be host arrays or JAX arrays restored by Orbax.
     """
     if not isinstance(live, jax.Array):
         return saved
+    target = _key_data(live)
+    if np.shape(target) != np.shape(saved) or getattr(saved, "dtype", None) != getattr(target, "dtype", None):
+        raise ValueError(f"Checkpoint shape or dtype differs from live array {live.shape}, {live.dtype}.")
     if jnp.issubdtype(live.dtype, jax.dtypes.prng_key):
         data = jax.random.key_data(live)
         return jax.random.wrap_key_data(
             jax.device_put(jnp.asarray(saved, dtype=data.dtype), data.sharding), impl=jax.random.key_impl(live)
         )
     return jax.device_put(jnp.asarray(saved, dtype=live.dtype), live.sharding)
-
-
-def _host_state(obj: nnx.Module | nnx.Optimizer) -> dict[str, Any]:
-    """Return the full state of an nnx object -- parameters, statistics and RNG state -- in host memory."""
-    return jax.tree.map(_to_host, nnx.to_pure_dict(nnx.state(obj)))
 
 
 def _missing_model_state(name: str) -> ValueError:
@@ -96,23 +93,19 @@ def _missing_model_state(name: str) -> ValueError:
     )
 
 
-def _load_pure_state(obj: nnx.Module | nnx.Optimizer, saved: Mapping[str, Any]) -> None:
-    """Write a saved host state back into an nnx object in place, keeping its identity and metadata.
-
-    The live state is read first so every leaf is restored against its current dtype and sharding.
-    """
+def _prepare_state(obj: nnx.Module | nnx.Optimizer, saved: Mapping[str, Any]) -> Any:
+    """Prepare a detached state so later validation failures leave live variables alone."""
     state = nnx.state(obj)
-    restored = jax.tree.map(_from_host, nnx.to_pure_dict(state), dict(saved))
+    restored = jax.tree.map(_restore_leaf, nnx.to_pure_dict(state), dict(saved))
     nnx.replace_by_pure_dict(state, restored)
-    nnx.update(obj, state)
+    return state
 
 
 @dataclass(kw_only=True)
 class FlaxDistributedStrategy:
     """Strategy owning the mesh a Flax run trains on and the sharding of its parameters.
 
-    Satisfies the torch `DistributedStrategy` protocol structurally, so the trainer and the
-    checkpointing callbacks treat both backends alike. Constructing the strategy activates its mesh
+    Constructing the strategy activates its mesh
     for the rest of the process (`jax.set_mesh` is a global setter that takes effect at `__init__`),
     which is what makes models built afterwards land on it.
     """
@@ -343,10 +336,18 @@ class FlaxDistributedStrategy:
         continues rather than restarts. *optimizer_models* is accepted for protocol compatibility and
         unused: nnx optimizer state is already keyed by parameter path.
         """
-        states: dict[str, Any] = {"models": {name: _host_state(model) for name, model in models.items()}}
+        return jax.tree.map(np.asarray, self.checkpoint_state(models, optimizers))
+
+    def checkpoint_state(
+        self,
+        models: Mapping[str, nnx.Module],
+        optimizers: Mapping[str, nnx.Optimizer] | None = None,
+    ) -> dict[str, Any]:
+        """Keep JAX arrays on their mesh for native Orbax save and target-aware restore."""
+        states = {"models": {name: nnx.to_pure_dict(nnx.state(m)) for name, m in models.items()}}
         if optimizers is not None:
-            states["optimizers"] = {name: _host_state(optimizer) for name, optimizer in optimizers.items()}
-        return states
+            states["optimizers"] = {name: nnx.to_pure_dict(nnx.state(o)) for name, o in optimizers.items()}
+        return jax.tree.map(_key_data, states)
 
     def load_state_dict(
         self,
@@ -366,12 +367,17 @@ class FlaxDistributedStrategy:
             raise ValueError("A training state is required to resume from.")
         model_states = state.get("models", {})
         optimizer_states = state.get("optimizers", {})
+        pending: list[tuple[nnx.Module | nnx.Optimizer, Any]] = []
         for name, model in models.items():
             if name not in model_states:
                 raise _missing_model_state(name)
-            _load_pure_state(model, model_states[name])
+            pending.append((model, _prepare_state(model, model_states[name])))
         for name, optimizer in optimizers.items():
-            _load_pure_state(optimizer, optimizer_states[name])
+            if name not in optimizer_states:
+                raise ValueError(f"Checkpoint has no state for optimizer {name!r}.")
+            pending.append((optimizer, _prepare_state(optimizer, optimizer_states[name])))
+        for obj, prepared in pending:
+            nnx.update(obj, prepared)
         return state
 
     def _tactic(self, name: str) -> str | None:

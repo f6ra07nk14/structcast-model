@@ -486,10 +486,10 @@ def test_a_generated_accumulating_learner_updates_twice_over_six_trainer_steps(t
     `on_update` consumers (a per-update LR scheduler, the update counter) act on the step the
     optimizer applies, and with `MultiSteps` the apply happens on the device, on the k-th
     `optimizer.update` call. The learner reads the applied count back from the optimizer state
-    after each step (`docs/adr/0018`), so the event may only fire on the step the weights actually
+    after each step, so the event may only fire on the step the weights actually
     move -- which this test pins by asserting events and movement on the same steps. Six steps at
     three is the smallest run that closes two windows. The cadence follows the native mechanism,
-    the window closes on the k-th call, as it does on torch (`docs/adr/0017`).
+    the window closes on the k-th call, as it does on torch.
     """
     model = _model_type(tmp_path)(rngs=nnx.Rngs(0))
     learner = _learner_type(tmp_path, parameters={"DEFAULT": {"accumulate_gradients": 3}})(model)
@@ -682,3 +682,19 @@ def test_a_half_precision_model_trains_under_the_scale_the_learner_owns(tmp_path
     assert learner._view_model.fc.dtype is jnp.float16
     assert jnp.isfinite(learner.inference_step(x=X, y=Y)["loss"])
     assert all(jnp.array_equal(a, b) for a, b in zip(after, _parameters(learner.models["model"]), strict=True))
+
+
+@pytest.mark.parametrize("poisoned", [0, 2])
+def test_scaled_segments_rollback_independently_while_counting_the_attempt(tmp_path: Path, poisoned: int) -> None:
+    """The first segment's attempted apply drives the clock even if its own gradients overflow."""
+    raw = {**load_any(SEGMENTS_YAML), "MIXED_PRECISION": True}
+    FlaxLearnerBuilder(raw=raw, current_path=str(SEGMENTS_YAML))()(tmp_path / "scaled_segments.py")
+    model_type = _model_type(tmp_path)
+    models = [model_type(rngs=nnx.Rngs(seed)) for seed in range(3)]
+    models[poisoned].fc.kernel[...] = jnp.full_like(models[poisoned].fc.kernel[...], jnp.nan)
+    learner = _load(tmp_path / "scaled_segments.py", "scaled_segments").Learner(*models)
+    learner.training_step(x=X, y=Y)
+    counts = [int(optimizer.step[...]) for optimizer in learner.optimizers.values()]
+    assert counts == ([0, 1] if poisoned == 0 else [1, 0])
+    assert learner.updates == 1
+    assert learner.has_updated

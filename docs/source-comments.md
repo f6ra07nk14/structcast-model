@@ -364,7 +364,7 @@ code, and the note itself.
 | Line | Code | Reason |
 | ---: | --- | --- |
 | 35 | `with try_import() as _fsdp_imports:` | torch >= 2.6 ships the stable per-parameter sharding (FSDP2) API. |
-| 38 | `with try_import() as _dcp_imports:` | torch >= 2.2; older builds admitted by the torch-cpu extra floor lack both. |
+| 38 | `with try_import() as _dcp_imports:` | torch >= 2.2; every build the torch extras admit (floor 2.5) ships both. |
 | 42 | `with try_import() as _tp_imports:` | torch >= 2.4 ships the DTensor tensor-parallel styles at this path. |
 | 197 | `plain = type(parameter) in (torch.Tensor, torch.nn.Parameter)` | Plain by exact type rather than ``isinstance(parameter, DTensor)``: the public DTensor path only exists from torch 2.5, while the tensor-parallel API that produces the mixture ships in 2.4 -- and a plain parameter is always exactly a Tensor or a Parameter. |
 | 338 | `post = getattr(super(), "__post_init__", None)` | `object` has no `__post_init__`, so the chain up ends here rather than at a bare super() call. |

@@ -18,7 +18,7 @@ from structcast_model.builders.base import (
     OptimizerSegment,
 )
 from structcast_model.builders.schema import LearnerBehavior, Template, UserDefinedLearner
-from structcast_model.builders.utils import resolve_getter, resolve_object, statement_names, stored_names
+from structcast_model.builders.utils import resolve_getter, resolve_object, statement_names
 from structcast_model.utils.base import to_snake, unique
 
 _CHECKPOINT_OPTIONS = frozenset(
@@ -151,7 +151,7 @@ class TorchUserDefinedLearner(UserDefinedLearner[TorchLearnerBehavior]):
     EMA: dict[str, bool | dict[str, Any]] = Field(default_factory=dict)
     """The models an exponential moving average shadows, keyed by the model name.
 
-    `true` takes the defaults; a mapping carries the keyword arguments of
+    `true` takes the defaults. `false` disables the entry. A mapping carries the keyword arguments of
     `torch.optim.swa_utils.AveragedModel`, each value resolved like any other DSL value. The average
     is emitted as the learner attribute `ema_<model>`, updated once per Update and runnable from
     `INFERENCE_FLOW` under that name.
@@ -246,9 +246,9 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         for inputs, output, layer in units:
             line = self._get_regular_step(inputs, output, layer)
             loads, stored = statement_names(line)
-            external += [n for n in loads - local if n not in external]
+            external += [n for n in loads if n not in local and n not in external]
             stores += [n for n in stored if n not in local]
-            local |= stored
+            local.update(stored)
             if layer in self.models:
                 counts[layer] += 1
             lines.append((line, layer))
@@ -325,7 +325,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                 else f"{mixed_precision_name}.scale({scaled}).backward({backward_kwargs})"
             )
             params = ["__need_update__", *[n for n in info["external"] if n in available], "**kwargs"]
-            needed = {loss} | set(self.outputs) | statement_names(backward_line)[0]
+            needed = {loss, *self.outputs, *statement_names(backward_line)[0]}
             needed |= {n for later in infos[i + 1 :] for n in later["external"]}
             returns = [n for n in info["stores"] if n in needed]
             function_name = f"_flow_{optimizer_name}"
@@ -360,7 +360,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
             available |= set(info["stores"])
         binds = [
             "self._steps += 1",
-            f"__need_update__ = self._steps % {self.accumulate_gradients} == 0"
+            f"__need_update__ = (self._steps - self._accumulation_start) % {self.accumulate_gradients} == 0"
             if self.accumulate_gradients
             else "__need_update__ = True",
         ] + [f"{n} = self.{n}" for n in used]
@@ -387,12 +387,8 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         lines: list[str] = []
         for model in self.ema:
             message = (
-                f'The exponential moving average of "{model}" cannot be built: the module carries DTensor '
-                "parameters, which an AveragedModel cannot average. Under FSDP2 the deepcopy an AveragedModel "
-                "takes is forbidden by the class fully_shard gives the module; under tensor parallelism the "
-                "copy succeeds, but the averaging kernel torch._foreach_lerp_ then refuses the mixed DTensor "
-                "and plain parameter list any partial plan produces. Drop the EMA entry, or train this model "
-                "under a strategy that keeps whole parameters: a single device or DDP."
+                f'The model "{model}" already carries DTensor parameters, which an AveragedModel cannot average '
+                "without a matching shadow prepared before sharding. Pass the unwrapped model and __strategy__."
             )
             lines += [
                 f'if any(type(p).__name__ == "DTensor" for p in {model}.parameters()):',
@@ -401,6 +397,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                 "# weights are the ones inside it. The average is only ever evaluated, never trained,",
                 "# so it stays in eval mode for the whole run.",
                 f"ema_{model} = {self.others[f'ema_{model}']}",
+                f"ema_{model}.requires_grad_(False)",
                 f"ema_{model}.eval()",
             ]
         return lines
@@ -411,7 +408,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         for unit in self.flow:
             if isinstance(unit, OptimizerSegment):
                 continue
-            if shared := sorted(statement_names(self._get_regular_step(*unit))[0] & shadows):
+            if shared := [n for n in statement_names(self._get_regular_step(*unit))[0] if n in shadows]:
                 raise SpecError(
                     f'The training FLOW reads "{shared[0]}", the exponential moving average of a model: the '
                     "average is a copy the optimizers never touch, and differentiating it trains nothing. "
@@ -450,7 +447,7 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
                     "input, a parameter of the flow functions and steps, would stand in for it. Rename the input."
                 )
         units = [u for u in (*self.flow, *self.inference_flow) if not isinstance(u, OptimizerSegment)]
-        for name in unique([n for _, output, _ in units for n in stored_names(output)]):
+        for name in unique([n for _, output, _ in units for n in self.stored_names(output)]):
             if name in reserved:
                 raise SpecError(
                     f'A FLOW of the learner stores "{name}", which the generated learner already binds for a model, '
@@ -477,7 +474,11 @@ class TorchLearnerIntermediate(LearnerIntermediate[TorchOptimizerSegment]):
         inputs = self._forward_inputs
         inputs += ", " if inputs else ""
         defaults = ", ".join(f'"{m}": [p.requires_grad for p in {m}.parameters()]' for m in self.models)
-        instances = [f"{k} = {v}" for k, v in self.others.items() if k != v and k not in shadows] + self._ema_lines
+        if "__strategy__" in self.others or "__strategy__" in self.layers:
+            raise SpecError("The learner reserves __strategy__ for model preparation.")
+        instances = [f"{k} = {v}" for k, v in self.others.items() if k != v and k not in shadows]
+        live_args = ", ".join(f"{m!r}: {m}" for m in self.models)
+        shadow_args = ", ".join(f"{m!r}: ema_{m}" for m in self.ema)
         return f"""\
 class {self.classname}:
     \"\"\"Learner generated from a PyTorch learner template.
@@ -487,10 +488,10 @@ class {self.classname}:
     rebinds each attribute to its compiled wrapper, so backward, clipping and stepping stay eager here.
     `training_step` runs backward every call -- dividing the loss by the accumulation divisor inside the
     backward expression -- and gates clipping, the optimizer step, `zero_grad()` and, under mixed precision,
-    the gradient scaler's unscale and update behind the accumulation gate it computes from its own `_steps`
-    counter, while `inference_step` runs under `torch.no_grad()`. The learner owns the training counters:
+    the gradient scaler's unscale and update on the number of batches since training began or resumed,
+    while `inference_step` runs under `torch.no_grad()`. The learner owns the training counters:
     `steps`, `updates` and `has_updated` report completed counts after each step, and
-    `restore_counters` seeds them after a checkpoint restore. Under float16 the gate keeps intent semantics:
+    `restore_counters` starts a new accumulation window. Under float16 the gate keeps intent semantics:
     `has_updated` reports that an apply was attempted, not that the gradient scaler let it land. `outputs`
     names the criteria the steps return, and `models`, `optimizers`, `optimizer_models`, `grad_scalers`,
     `learning_rates`, `weight_decays` and `param_group_names` expose what a trainer reads off the learner.
@@ -498,7 +499,10 @@ class {self.classname}:
     `kwargs.get`; the keywords given at construction are `**__kwargs__`, a name no flow reads by accident.
     \"\"\"
 
-    def __init__(self, {self._learner_models}, **__kwargs__):
+    def __init__(self, {self._learner_models}, *, __strategy__=None, **__kwargs__):
+        {sep.join(self._ema_lines)}
+        if __strategy__ is not None:
+            {self._learner_models}, = __strategy__.prepare({{{live_args}}}, {{{shadow_args}}}).values()
         device_type = next({self.models[0]}.parameters()).device.type
         {sep.join([f"{m}.zero_grad()" for m in self.models])}
         {sep.join([f"{k} = {v}" for k, v in initialized_layers.items() if k != v])}
@@ -506,8 +510,12 @@ class {self.classname}:
         {sep.join(self._forward_training_flow)}
         {sep.join(self._forward_inference_flow)}
         {sep.join([f"self.{k} = {k}" for k in self.others])}
+        if __strategy__ is not None:
+            for optimizer in self.optimizers.values():
+                structcast_model.torch.split_mixed_param_groups(optimizer)
         self._requires_grad_defaults = {{{defaults}}}
         self._steps = 0
+        self._accumulation_start = 0
         self._updates = 0
         self._has_updated = False
         self.inputs = {self.inputs}
@@ -525,6 +533,8 @@ class {self.classname}:
     def restore_counters(self, steps: int, updates: int) -> None:
         self._steps = steps
         self._updates = updates
+        self._accumulation_start = steps
+        self._has_updated = False
 
     @property
     def steps(self):
@@ -628,6 +638,8 @@ class TorchLearnerBuilder(BaseLearnerBuilder[TorchLearnerIntermediate]):
                     f'EMA names "{model}", which is not a model of the learner: an EMA key names a model the '
                     f"learner trains, which are {module.TRAINABLE_LAYERS}."
                 )
+            if config is False:
+                continue
             if (name := f"ema_{model}") in others or name in module.INPUTS or name in module.OUTPUTS:
                 raise SpecError(
                     f'The EMA of "{model}" is emitted as "{name}", which the learner already uses for a model, '
@@ -644,7 +656,7 @@ class TorchLearnerBuilder(BaseLearnerBuilder[TorchLearnerIntermediate]):
         return {
             "accumulate_gradients": module.ACCUMULATE_GRADIENTS,
             "mixed_precision_type": module.MIXED_PRECISION_TYPE,
-            "ema": list(module.EMA),
+            "ema": [name for name, config in module.EMA.items() if config is not False],
         }
 
     def _get_mixed_precision(

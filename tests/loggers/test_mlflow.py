@@ -8,6 +8,7 @@ from typing import Any
 import mlflow
 import pytest
 
+from structcast_model.checkpoints import loading, saving
 from structcast_model.loggers.base import Logger
 from structcast_model.loggers.mlflow import MLflowLogger
 from structcast_model.loggers.state_backends import FlaxStateBackend
@@ -106,3 +107,51 @@ def test_mlflow_logger_rejects_a_reference_it_cannot_resolve(tmp_path: Path, ref
 def test_mlflow_logger_satisfies_the_logger_protocol() -> None:
     """The CLI picks a backend by name, so a member missing from one of them breaks that choice."""
     assert isinstance(MLflowLogger(experiment="phase-two"), Logger)
+
+
+def test_mlflow_checkpoint_keeps_shards_across_runs(mlflow_store: Any, tmp_path: Path) -> None:
+    """Verify that a checkpoint can carry a complete directory of shards."""
+    with MLflowLogger(experiment="source") as source, saving(source, [], storage="dcp") as directory:
+        run_id = mlflow_store.active_run().info.run_id
+        (directory / "resume").mkdir()
+        (directory / "weights").mkdir()
+        (directory / "resume/state").touch()
+        (directory / "weights/.metadata").write_bytes(b"index")
+        (directory / "weights/part").write_bytes(b"shard")
+    (checkpoint,) = mlflow_store.MlflowClient().list_artifacts(run_id)
+    with (
+        MLflowLogger(experiment="destination") as destination,
+        loading(destination, f"runs:/{run_id}/{checkpoint.path}", [], formats=("dcp",)) as (downloaded, _),
+    ):
+        assert (downloaded / "weights/.metadata").read_bytes() == b"index"
+        assert (downloaded / "weights/part").read_bytes() == b"shard"
+    assert not downloaded.exists()
+
+
+def test_mlflow_interrupted_publication_never_exposes_a_manifest(
+    mlflow_store: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A payload upload failing midway must leave no manifest behind and must reach the caller.
+
+    Readers trust any checkpoint carrying a manifest, so the manifest must be uploaded last and
+    files that went through before the failure must stay unreachable.
+    """
+    upload = mlflow.log_artifact
+
+    def interrupted(local_path: str, artifact_path: str | None = None) -> None:
+        if Path(local_path).name == "resume.pt":
+            raise OSError("connection reset")
+        upload(local_path, artifact_path)
+
+    def save_epoch(logger: MLflowLogger) -> None:
+        with saving(logger, [], storage="pt") as directory:
+            (directory / "weights.pt").write_bytes(b"weights")
+            (directory / "resume.pt").write_bytes(b"resume")
+
+    monkeypatch.setattr(mlflow, "log_artifact", interrupted)
+    with MLflowLogger(experiment="source") as logger:
+        run_id = mlflow_store.active_run().info.run_id
+        with pytest.raises(OSError, match="connection reset"):
+            save_epoch(logger)
+    remote = mlflow_store.artifacts.download_artifacts(run_id=run_id, dst_path=str(tmp_path / "remote"))
+    assert "manifest.json" not in {path.name for path in Path(remote).rglob("*")}

@@ -1,5 +1,7 @@
 # Flax optimizer segments build nnx.Optimizer directly from the DSL
 
+> **Amendment, 2026-12-21.** The supported flax floor is now `flax>=0.12.8` in the `jax-cpu`, `jax-cu12` and `jax-cu13` extras, and `tox -e flax-floor` pins 0.12.8, because `flax.nnx.EMA`, which generated Flax learners use for `EMA`, first ships in 0.12.8. `nnx.as_pure` therefore exists across the whole supported range. `unwrap_variables` stays as the same one-`jax.tree.map` walk, kept as a stable local function rather than removed. It unwraps `Variable` leaves only: `nnx.as_pure` also turns a bare array reference into its value, so "whose whole body is that one tree walk" below holds for the `Variable` walk, not for the whole of `as_pure`. This replaces the 0.12.6 floor and the 0.12.6 `tox -e flax-floor` pin in "Trade-offs" below.
+
 > **Superseded in part by ADR-0019.** The owned-module container clause below ("several wrapped
 > in `nnx.List`") is replaced by a plain module tuple; the rest of this ADR stands.
 

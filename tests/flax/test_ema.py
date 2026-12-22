@@ -1,4 +1,4 @@
-"""Runtime tests for the `EMA` shadow models a Flax learner declares (`docs/adr/0021`).
+"""Runtime tests for the `EMA` shadow models a Flax learner declares.
 
 The generated learner is exec'd from a file and driven with real `flax.nnx` modules, compiled the
 way the CLI compiles it: the update is a deliberate host call outside the traced step, so whether it
@@ -7,6 +7,7 @@ lands, when, and by how much is only decided once the emitted code actually runs
 
 from importlib.util import module_from_spec, spec_from_file_location
 from inspect import Parameter, signature
+import json
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -19,6 +20,9 @@ from structcast.core.exceptions import SpecError
 from flax import nnx
 from structcast_model.builders.flax import FlaxBuilder, FlaxLearnerBuilder
 from structcast_model.flax.distributed import FlaxDistributedStrategy
+from structcast_model.flax.trainer import restore_training_state
+from structcast_model.loggers.base import NullLogger
+from structcast_model.loggers.state_backends import save_checkpoint
 from structcast_model.utils.base import load_any
 from tests import FIXTURES_DIR
 
@@ -302,35 +306,98 @@ def test_a_name_the_average_needs_and_the_learner_already_uses_is_rejected(mutat
         _ = FlaxLearnerBuilder(raw=raw, current_path=str(LEARNER_YAML))().scripts
 
 
+def _checkpoint(directory: Path, learner: Any, strategy: FlaxDistributedStrategy) -> str:
+    """Write *learner* as the epoch saver does, an Orbax checkpoint a resume can name by its path."""
+    states = strategy.checkpoint_state(dict(learner.models), learner.optimizers)
+    states["grad_scalers"] = {}
+    states["meta"] = {"epoch": 1, "step": learner.steps, "update": learner.updates}
+    save_checkpoint(directory, states, orbax=True)
+    (directory / "manifest.json").write_text(
+        json.dumps({"format": "orbax", "weights": "weights", "resume": "resume", "bests": []})
+    )
+    return str(directory)
+
+
+def _resume(checkpoint: str, learner: Any, strategy: FlaxDistributedStrategy) -> int:
+    """Resume *learner* from *checkpoint* through the path `scm flax train --resume` takes."""
+    return restore_training_state(
+        resume=checkpoint,
+        strategy=strategy,
+        models=dict(learner.models),
+        learner=learner,
+        start_epoch=1,
+        logger=NullLogger(),
+    )
+
+
 def test_resuming_a_checkpoint_written_before_the_average_was_declared_says_so(tmp_path: Path) -> None:
     """Adding an `EMA` to a learner outdates every checkpoint of it, and the resume has to say which.
 
-    The bare `KeyError` this used to raise named the dictionary, not the migration; the message is
-    the torch one word for word, because the two frameworks share the checkpoint contract.
+    The message is the torch one word for word, because the two frameworks share the checkpoint
+    contract; a structure mismatch from Orbax would name neither the model nor the migration. The
+    refusal also has to come before anything is loaded: the saved model is valid on its own, so
+    writing it before finding the average missing would leave a half-resumed learner behind.
     """
-    plain = _learner(tmp_path, load_any(LEARNER_YAML), "plain")
     strategy = FlaxDistributedStrategy(preset="single")
-    saved = strategy.state_dict(dict(plain.models))
+    plain = _learner(tmp_path, load_any(LEARNER_YAML), "plain")
+    plain.training_step(x=X, y=Y)
+    checkpoint = _checkpoint(tmp_path / "plain-checkpoint", plain, strategy)
     averaged = _learner(tmp_path, _ema_raw(), "averaged")
+    untouched = _kernel(averaged, "model")
 
     with pytest.raises(ValueError, match='carries no state for model "ema_model"'):
-        strategy.load_state_dict(dict(averaged.models), {}, None, saved)
+        _resume(checkpoint, averaged, strategy)
+
+    assert not jnp.array_equal(untouched, _kernel(plain, "model"))
+    assert jnp.array_equal(untouched, _kernel(averaged, "model"))
 
 
-def test_a_checkpoint_carrying_an_average_the_learner_dropped_still_resumes(tmp_path: Path) -> None:
+def test_a_checkpoint_carrying_an_average_the_learner_dropped_still_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The other direction is not a failure: state for a model the learner no longer has is ignored.
 
-    Dropping an `EMA` declaration leaves the weights, the optimizer state and the counters resumable,
-    and nothing in the run depends on the average that was.
+    `EMA: {model: false}` is a supported toggle, so a run that turns its average off mid-way keeps
+    the weights, the optimizer state and the counters of its checkpoints, as Torch does by loading
+    only the live models; nothing in the run depends on the average that was. The checkpoint is named
+    by a relative path, which `--resume` accepts as a local path although Orbax only reads absolute ones.
     """
+    monkeypatch.chdir(tmp_path)
+    strategy = FlaxDistributedStrategy(preset="single")
     averaged = _learner(tmp_path, _ema_raw(), "averaged")
     for _ in range(2):
         averaged.training_step(x=X, y=Y)
-    strategy = FlaxDistributedStrategy(preset="single")
-    saved = strategy.state_dict(dict(averaged.models))
-    plain = _learner(tmp_path, load_any(LEARNER_YAML), "plain")
+    checkpoint = _checkpoint(Path("averaged-checkpoint"), averaged, strategy)
+    plain = _learner(tmp_path, _ema_raw(EMA={"model": False}), "plain")
 
-    strategy.load_state_dict(dict(plain.models), {}, None, saved)
+    assert _resume(checkpoint, plain, strategy) == 2
 
     assert set(plain.models) == {"model"}
     assert jnp.array_equal(_kernel(plain, "model"), _kernel(averaged, "model"))
+    assert nnx.state(plain.optimizers["optimizer"]).step[...] == 2
+    assert (plain.steps, plain.updates) == (2, 2)
+
+
+def test_false_ema_omits_the_shadow(tmp_path: Path) -> None:
+    """A disabled average must not allocate a second model."""
+    learner = _learner(tmp_path, _ema_raw(EMA={"model": False}))
+    assert list(learner.models) == ["model"]
+
+
+def test_overflow_at_window_boundary_counts_attempt_without_consuming_accumulated_gradients(tmp_path: Path) -> None:
+    """A rejected apply still advances the shadow clock and leaves the same window open."""
+    learner = _learner(
+        tmp_path,
+        _ema_raw(EMA={"model": {"decay": 0.5}}),
+        parameters={"DEFAULT": {"accumulate_gradients": 2, "mixed_precision": True}},
+    )
+    for _ in range(3):
+        learner.training_step(x=X, y=Y)
+    live, previous = _kernel(learner, "model"), _kernel(learner)
+    learner.training_step(x=X.at[0, 0].set(jnp.nan), y=Y)
+    assert learner.updates == 2
+    assert jnp.array_equal(live, _kernel(learner, "model"))
+    assert jnp.allclose(_kernel(learner), (live + previous) / 2)
+    learner.training_step(x=X, y=Y)
+    assert learner.updates == 3
+    assert not jnp.array_equal(live, _kernel(learner, "model"))

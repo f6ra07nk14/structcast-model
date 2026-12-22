@@ -109,7 +109,7 @@ def shapes_option(help_text: str) -> Any:
 def compile_option(api: str, tail: str = "") -> Any:
     """Build the `--compile` option, the one declaration behind all six `time` and `train` commands.
 
-    `docs/adr/0024` gives the flag a single meaning -- what the command runs, handed to the
+    The flag has one meaning -- what the command runs, handed to the
     framework's own graph compiler -- so the only differences left are which compiler to name and
     what each command has to add about it.
 
@@ -153,6 +153,10 @@ def matmul_precision_option(detail: str = "") -> Any:
     )
 
 
+checkpoint_source = Argument(..., help="Completed local checkpoint directory containing manifest.json.")
+export_destination = Argument(..., help="New path for the named inference weights.")
+
+
 def resume_option(restores: str, unsaved: str) -> Any:
     """Build the `--resume` option for the frameworks whose runs save a training state.
 
@@ -167,9 +171,9 @@ def resume_option(restores: str, unsaved: str) -> Any:
     return Option(
         None,
         "--resume",
-        help="Training state to resume from, in a form the active --logger understands: a local path always "
+        help="Use a completed checkpoint directory. A local path always "
         "works, 'runs:/<run_id>/<artifact>' requires --logger mlflow, and "
-        "'wandb://<entity>/<project>/<run_id>/<file>' requires --logger wandb; resuming across services is not "
+        "'wandb://<entity>/<project>/<run_id>/<checkpoint>:v0' requires --logger wandb. Cross-service resume is not "
         f"supported. {restores} Resume is exact only at epoch boundaries: the saved state carries the epoch, "
         f"step and update counters but no {unsaved} state, so the resumed epoch restarts from the beginning of "
         "the dataset.",
@@ -323,9 +327,8 @@ save_criteria = Option(
     "-SC",
     default_factory=list,
     show_default=False,
-    help='Criterion names whose best-scoring model states are saved, as a "best_<criterion>" artifact. Each '
-    "name must also be given to --lower-criterion or --higher-criterion, spelled the same way; a name in "
-    "neither list is silently ignored, and omitting the option saves no best-model artifact.",
+    help="Record a reference to the shared weights when this criterion improves. "
+    "Also name it in --lower-criterion or --higher-criterion.",
 )
 experiment = Option("experiment", "--experiment", "-E", envvar="EXPERIMENT", help="Experiment name for the logger.")
 logger_name = Option("mlflow", "--logger", help="Experiment tracking service to record the run to.")
@@ -353,10 +356,12 @@ ci = Option(
 __all__ = [
     "PATH_FORM_HELP",
     "batch_size",
+    "checkpoint_source",
     "ci",
     "compile_option",
     "epochs",
     "experiment",
+    "export_destination",
     "higher_criteria",
     "learner_outputs",
     "learner_pattern",

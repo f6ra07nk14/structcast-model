@@ -163,7 +163,7 @@ class SimpleLearner:
         # The criteria both steps return. The CLI reads them off the learner to build the tracker
         # and the progress-bar rows, unless `--learner-outputs` overrides them.
         self.outputs = ["loss", "accuracy"]
-        # The learner owns the training counters: the trainer only reads them (docs/adr/0018).
+        # The learner owns the training counters: the trainer only reads them.
         self._steps = 0
         self._last_updates = 0
         self._has_updated = False

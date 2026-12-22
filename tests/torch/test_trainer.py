@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
+from shutil import copytree
 from typing import Any
 
 import pytest
@@ -10,7 +12,7 @@ from torch.nn import Module
 
 from structcast_model.base_trainer import BaseInfo, SimpleDataProvider
 from structcast_model.loggers.base import NullLogger
-from structcast_model.torch.distributed import SingleDeviceStrategy
+from structcast_model.torch.distributed import FullyShardedDataParallelStrategy, SingleDeviceStrategy, sync_gate
 from structcast_model.torch.trainer import (
     TorchBestCriterion,
     TorchTracker,
@@ -21,6 +23,7 @@ from structcast_model.torch.trainer import (
     get_torch_device,
     initial_distributed_env,
     initial_model,
+    restore_training_state,
 )
 from tests.fakes import CountingLearner, SteppedInfo
 import torch
@@ -523,22 +526,23 @@ def test_torch_tracker_from_criteria_auto_detects_non_distributed() -> None:
 
 
 class _RecordingLogger(NullLogger):
-    """Logger recording only the state dictionaries, which is all the saver produces."""
+    """Keep a published checkpoint for an offline restore."""
 
-    def __init__(self) -> None:
-        """Start with nothing recorded."""
-        self.states: list[tuple[dict[str, Any], str]] = []
+    def __init__(self, path: Path) -> None:
+        self.path = path
 
-    def log_state_dict(self, states: Any, name: str) -> None:
-        """Record the state dictionary the saver hands over."""
-        self.states.append((dict(states), name))
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        copytree(directory, self.path)
 
 
-def test_training_state_saver_records_everything_needed_to_resume() -> None:
-    """A run is resumed from the weights, the optimizer state, and the loop counters together."""
+@pytest.mark.parametrize("dcp", [False, True])
+def test_training_state_saver_records_everything_needed_to_resume(tmp_path: Path, dcp: bool) -> None:
+    """Inference consumes bare weights, while resuming also requires EMA count and optimizer state."""
     model = torch.nn.Linear(4, 2)
+    ema = torch.optim.swa_utils.AveragedModel(model)
+    ema.update_parameters(model)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-    learner = _StubLearner(models={"model": model}, optimizers={"opt": optimizer})
+    learner = _StubLearner(models={"model": model, "ema_model": ema}, optimizers={"opt": optimizer})
     trainer = TorchTrainer(
         device="cpu",
         learner=learner,
@@ -547,13 +551,30 @@ def test_training_state_saver_records_everything_needed_to_resume() -> None:
     )
     trainer.epoch = 3
     learner.restore_counters(steps=7, updates=2)
-    recorder = _RecordingLogger()
-    TrainingStateSaver(logger=recorder, strategy=SingleDeviceStrategy(device="cpu")).on_epoch_end(trainer)
-    states, name = recorder.states[0]
-    assert name == "training_state"
-    assert "weight" in states["models"]["model"]
-    assert states["optimizers"]["opt"]["param_groups"][0]["lr"] == 0.1
-    assert states["meta"] == {"epoch": 3, "step": 7, "update": 2}
+    learner.has_updated = True
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    strategy = SingleDeviceStrategy(device="cpu")
+    TrainingStateSaver(logger=recorder, strategy=strategy, dcp=dcp).on_epoch_end(trainer)
+    assert not list(recorder.path.glob("gradients-*.pt"))
+    if not dcp:
+        weights = torch.load(recorder.path / "weights.pt", weights_only=True)
+        torch.nn.Linear(4, 2).load_state_dict(weights["ema_model"], strict=True)
+    ema.n_averaged.zero_()
+    ema.get_parameter("module.weight").detach().zero_()
+    learner.restore_counters(steps=0, updates=0)
+    optimizer.param_groups[0]["lr"] = 2.0
+    epoch = restore_training_state(
+        resume=str(recorder.path),
+        strategy=strategy,
+        models=learner.models,
+        learner=learner,
+        start_epoch=1,
+        logger=recorder,
+    )
+    assert (epoch, learner.steps, learner.updates) == (4, 7, 2)
+    assert optimizer.param_groups[0]["lr"] == 0.1
+    assert int(ema.n_averaged) == 1
+    torch.testing.assert_close(ema.module.weight, model.weight)
 
 
 class _RecordingStrategy(SingleDeviceStrategy):
@@ -565,7 +586,9 @@ class _RecordingStrategy(SingleDeviceStrategy):
         self.calls: list[dict[str, Any]] = []
         self.pairings: list[Any] = []
 
-    def state_dict(self, models: Any, optimizers: Any = None, optimizer_models: Any = None) -> dict[str, Any]:
+    def state_dict(
+        self, models: Any, optimizers: Any = None, optimizer_models: Any = None, *, sharded: bool = False
+    ) -> dict[str, Any]:
         """Record the models and pairing handed over, returning a state no plain `state_dict()` could produce."""
         self.calls.append(dict(models))
         self.pairings.append(optimizer_models)
@@ -620,9 +643,7 @@ class _BestRecordingLogger(NullLogger):
 
 def test_from_criteria_builds_one_wired_monitor_per_criterion() -> None:
     """The CLI hands its criteria lists straight to this factory, so the modes must map correctly."""
-    monitors = TorchBestCriterion.from_criteria(
-        ["acc"], ["loss"], ["acc"], _BestRecordingLogger(), SingleDeviceStrategy(device="cpu")
-    )
+    monitors = TorchBestCriterion.from_criteria(["acc"], ["loss"], ["acc"], _BestRecordingLogger())
     assert [(monitor.target, monitor.mode) for monitor in monitors] == [("acc", "max"), ("loss", "min")]
     assert all(len(monitor.callbacks) == 1 for monitor in monitors)
 
@@ -630,7 +651,7 @@ def test_from_criteria_builds_one_wired_monitor_per_criterion() -> None:
 def test_from_criteria_monitor_logs_the_best_value_each_epoch() -> None:
     """The best value must land in the run as a metric: that is what makes a run comparable afterwards."""
     logger = _BestRecordingLogger()
-    (monitor,) = TorchBestCriterion.from_criteria([], ["val_loss"], [], logger, SingleDeviceStrategy(device="cpu"))
+    (monitor,) = TorchBestCriterion.from_criteria([], ["val_loss"], [], logger)
     info = SteppedInfo(named_models={"model": torch.nn.Linear(4, 2)})
     info.epoch, info.current_step = 1, 5
     info.history[1] = {"val_loss": 0.3}
@@ -639,49 +660,169 @@ def test_from_criteria_monitor_logs_the_best_value_each_epoch() -> None:
     assert logger.states == []
 
 
-@pytest.mark.parametrize(("save_criteria", "expected"), [(["val_loss"], ["best_val_loss"]), ([], [])])
-def test_from_criteria_saves_the_state_only_for_save_criteria(save_criteria: list[str], expected: list[str]) -> None:
-    """Weights are only written for criteria the user asked to save, since every save costs disk space."""
-    logger = _BestRecordingLogger()
-    (monitor,) = TorchBestCriterion.from_criteria(
-        [], ["val_loss"], save_criteria, logger, SingleDeviceStrategy(device="cpu")
-    )
-    info = SteppedInfo(named_models={"model": torch.nn.Linear(4, 2)})
-    info.epoch, info.current_step = 1, 5
-    info.history[1] = {"val_loss": 0.3}
-    monitor.on_epoch_end(info)
-    assert logger.states == expected
-
-
-def test_from_criteria_does_not_save_a_stale_best() -> None:
-    """A best reached at an earlier step must not overwrite the saved weights of the current models."""
-    logger = _BestRecordingLogger()
-    (monitor,) = TorchBestCriterion.from_criteria(
-        [], ["val_loss"], ["val_loss"], logger, SingleDeviceStrategy(device="cpu")
-    )
-    info = SteppedInfo(named_models={"model": torch.nn.Linear(4, 2)})
-    info.epoch, info.current_step = 1, 5
-    info.history[1] = {"val_loss": 0.3}
-    monitor.on_epoch_end(info)
-    info.epoch, info.current_step = 2, 9
-    info.history[2] = {"val_loss": 0.9}
-    monitor.on_epoch_end(info)
-    assert logger.states == ["best_val_loss"]
-
-
-def test_from_criteria_saves_the_states_the_strategy_produced() -> None:
-    """The saved weights must come from the strategy, which is what makes them wrapper-free and gathered.
-
-    Calling `state_dict()` on the models directly would write shards under FSDP2 and `module.*` keys
-    under DDP, neither of which any loader accepts.
-    """
-    logger = _BestRecordingLogger()
+def test_two_improvements_share_one_weights_snapshot(tmp_path: Path) -> None:
+    """The monitors record decisions and the saver runs one collective for the entire epoch."""
+    logger = _RecordingLogger(tmp_path / "checkpoint")
     strategy = _RecordingStrategy()
     model = torch.nn.Linear(4, 2)
-    (monitor,) = TorchBestCriterion.from_criteria([], ["val_loss"], ["val_loss"], logger, strategy)
-    info = SteppedInfo(named_models={"model": model})
-    info.epoch, info.current_step = 1, 5
-    info.history[1] = {"val_loss": 0.3}
-    monitor.on_epoch_end(info)
+    bests = TorchBestCriterion.from_criteria(["acc"], ["loss"], ["acc", "loss"], logger)
+    trainer = TorchTrainer(
+        device="cpu",
+        learner=_StubLearner(models={"model": model}),
+        tracker=TorchTracker.from_criteria(["loss"], distributed=False),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    trainer.epoch = 1
+    trainer.history[1] = {"loss": 0.3, "acc": 0.9}
+    for monitor in bests:
+        monitor.on_epoch_end(trainer)
+    TrainingStateSaver(logger=logger, strategy=strategy, bests=bests).on_epoch_end(trainer)
     assert strategy.calls == [{"model": model}]
-    assert logger.payloads == [{"gathered": True}]
+    assert torch.load(logger.path / "weights.pt", weights_only=True) == {"gathered": True}
+    assert bests[0].reference == bests[1].reference
+    assert all(monitor.improved for monitor in bests)
+
+
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("updates", [0, 1])
+@pytest.mark.parametrize("optimizer", [torch.optim.AdamW, torch.optim.SGD])
+def test_resume_mid_window_discards_unfinished_gradients(
+    tmp_path: Path, dcp: bool, updates: int, optimizer: Any
+) -> None:
+    """Saving keeps live gradients while a restart uses only new batches for the next update.
+
+    The rate a per-epoch schedule already moved must come back too, even before the first update,
+    when the optimizer has no state for DCP to restore: otherwise the next update uses the base rate.
+    """
+
+    def build() -> Any:
+        model = torch.nn.Linear(2, 1)
+        opt = optimizer(model.parameters(), lr=0.1)
+        return _StubLearner(models={"model": model}, optimizers={"opt": opt})
+
+    def microstep(learner: Any, index: int) -> None:
+        model, opt = learner.models["model"], learner.optimizers["opt"]
+        (model(torch.tensor([[1.0, float(index)]])) * (1 if index < 4 else -1)).sum().backward()
+        if index == 4:
+            opt.step()
+            opt.zero_grad()
+
+    learner = build()
+    if updates:
+        microstep(learner, 4)
+    for index in range(1, 4):
+        microstep(learner, index)
+    learner.restore_counters(steps=updates * 4 + 3, updates=updates)
+    learner.optimizers["opt"].param_groups[0]["lr"] = 0.05
+    trainer = TorchTrainer(
+        device="cpu",
+        learner=learner,
+        tracker=TorchTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    trainer.epoch = 1
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    strategy = SingleDeviceStrategy(device="cpu")
+    pending = [p.grad.clone() for p in learner.models["model"].parameters()]
+    TrainingStateSaver(logger=recorder, strategy=strategy, dcp=dcp).on_epoch_end(trainer)
+    assert not list(recorder.path.glob("gradients-*.pt"))
+    torch.testing.assert_close([p.grad for p in learner.models["model"].parameters()], pending)
+    if updates == 0:
+        assert not learner.optimizers["opt"].state
+    fresh = build()
+    microstep(fresh, 1)
+    restore_training_state(
+        resume=str(recorder.path), strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=recorder
+    )
+    assert (fresh.steps, fresh.updates) == (updates * 4 + 3, updates)
+    assert fresh.optimizers["opt"].param_groups[0]["lr"] == 0.05
+    assert all(p.grad is None for p in fresh.models["model"].parameters())
+    learner.optimizers["opt"].zero_grad()
+    for item in (learner, fresh):
+        for index in range(1, 5):
+            microstep(item, index)
+    torch.testing.assert_close(fresh.models["model"].state_dict(), learner.models["model"].state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        fresh.optimizers["opt"].state_dict()["state"], learner.optimizers["opt"].state_dict()["state"], rtol=0, atol=0
+    )
+
+
+def test_resume_restores_the_loss_scale_the_run_learned(tmp_path: Path) -> None:
+    """A float16 run's loss scale and growth count are learned state, so a resume must carry them on.
+
+    Restarting at the initial scale overflows again and skips updates until the scale backs off to
+    where the interrupted run already was, so the resumed updates differ from an uninterrupted run.
+    """
+
+    def build() -> Any:
+        model = torch.nn.Linear(2, 1)
+        learner: Any = _StubLearner(
+            models={"model": model}, optimizers={"opt": torch.optim.SGD(model.parameters(), lr=0.1)}
+        )
+        learner.grad_scalers = {"opt": torch.amp.GradScaler("cpu")}
+        return learner
+
+    learner = build()
+    model, opt, scaler = learner.models["model"], learner.optimizers["opt"], learner.grad_scalers["opt"]
+    for factor in (float("inf"), 1.0):  # One overflow backs the scale off, one clean step counts toward growth.
+        scaler.scale(model(torch.ones(1, 2)).sum() * factor).backward()
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad()
+    saved = scaler.state_dict()
+    assert (saved["scale"], saved["_growth_tracker"]) == (2.0**15, 1)
+    learner.restore_counters(steps=2, updates=1)
+    learner.has_updated = True
+    trainer = TorchTrainer(
+        device="cpu",
+        learner=learner,
+        tracker=TorchTracker.from_criteria(["loss"], distributed=False),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    strategy = SingleDeviceStrategy(device="cpu")
+    TrainingStateSaver(logger=recorder, strategy=strategy).on_epoch_end(trainer)
+    fresh = build()
+    restore_training_state(
+        resume=str(recorder.path), strategy=strategy, models=fresh.models, learner=fresh, start_epoch=1, logger=recorder
+    )
+    assert fresh.grad_scalers["opt"].state_dict() == saved
+
+
+def test_hidden_fsdp_accumulation_restarts_with_a_fresh_window(tmp_path: Path, single_process_gloo: None) -> None:
+    """FSDP retains hidden gradients during training and a fresh learner starts without them."""
+    strategy = FullyShardedDataParallelStrategy(
+        device="cpu", mp_policy={"param_dtype": "bfloat16", "reduce_dtype": "float32"}
+    )
+    models = strategy.prepare({"model": torch.nn.Linear(2, 1)}, {})
+    model = models["model"]
+    sync_gate(model, False)
+    model(torch.ones(1, 2)).sum().backward()
+    learner = _StubLearner(models=models, optimizers={"opt": torch.optim.SGD(model.parameters(), lr=0.1)})
+    learner.restore_counters(steps=1, updates=0)
+    info = TorchTrainer(
+        device="cpu",
+        learner=learner,
+        tracker=TorchTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[]),
+    )
+    recorder = _RecordingLogger(tmp_path / "checkpoint")
+    TrainingStateSaver(logger=recorder, strategy=strategy).on_epoch_end(info)
+    assert (recorder.path / "weights" / ".metadata").exists()
+    assert not list(recorder.path.glob("gradients-*.pt"))
+    strategy.resume = True
+    with torch.device("meta"):
+        module = torch.nn.Linear(2, 1)
+    restored = strategy.prepare({"model": module}, {})
+    fresh = _StubLearner(models=restored, optimizers={"opt": torch.optim.SGD(restored["model"].parameters(), lr=0.1)})
+    restore_training_state(
+        resume=str(recorder.path), strategy=strategy, models=restored, learner=fresh, start_epoch=1, logger=recorder
+    )
+    assert (fresh.steps, fresh.updates) == (1, 0)
+    for current, expected in ((model, 2.0), (restored["model"], 1.0)):
+        sync_gate(current, True)
+        current(torch.ones(1, 2)).sum().backward()
+        for parameter in current.parameters():
+            assert isinstance(parameter.grad, torch.distributed.tensor.DTensor)
+            gradient = parameter.grad.to_local()
+            torch.testing.assert_close(gradient, torch.full_like(gradient, expected))

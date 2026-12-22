@@ -46,6 +46,11 @@ def _load_example_module() -> Any:
     return module
 
 
+# Before the module is loaded: importing the example imports TensorFlow, which the flax floor
+# environment does not install. The pipeline is an example integration rather than a floor concern,
+# so skipping the file there is the right outcome -- and a collection-time ImportError would not be.
+pytest.importorskip("tensorflow")
+
 UnpairedImageLoader = _load_example_module().UnpairedImageLoader
 
 

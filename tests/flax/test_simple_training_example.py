@@ -66,7 +66,7 @@ def test_the_example_learner_satisfies_the_trainer_protocol() -> None:
 
 
 def test_the_training_step_declares_its_state_the_way_the_cli_donates_it() -> None:
-    """The step signature is the donation contract a hand-written learner opts into (ADR-0019).
+    """The step signature is the donation contract a hand-written learner opts into.
 
     `scm flax train` reads the positional-or-keyword parameters off the step and donates exactly
     those buffers. A batch entry taken positionally would be donated too, and a model taken

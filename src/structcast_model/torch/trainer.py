@@ -1,17 +1,24 @@
 """Trainer for PyTorch models."""
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from structcast_model import checkpoints
 from structcast_model.base_trainer import BaseInfo, BaseTrainer, BestCriterion, Learner
 from structcast_model.builders.schema import TensorSpec, TensorSpecTree
 from structcast_model.loggers.base import Logger
-from structcast_model.torch.distributed import DistributedStrategy, initial_distributed_env
+from structcast_model.torch.checkpoints import load_checkpoint, save_checkpoint
+from structcast_model.torch.distributed import (
+    DistributedStrategy,
+    FullyShardedDataParallelStrategy,
+    TensorParallelStrategy,
+    initial_distributed_env,
+)
 from structcast_model.torch.layers.criteria_tracker import CriteriaTracker
 from structcast_model.torch.types import Tensor
 from structcast_model.torch.utils import get_torch_device, get_torch_device_type
@@ -42,7 +49,8 @@ def create_torch_inputs(shape: Any, *, batch_size: int = 1) -> Any:
             This will be prepended to the shape of every tensor specification.
 
     Returns:
-        Any: The created inputs, which can be a tensor, a dictionary of tensors, or a list of tensors.
+        Any: A tensor, a dictionary of tensors or a list of tensors. Meta inputs use float32
+            for shape inference when the requested dtype would require autocast.
 
     Raises:
         ValueError: If the shape is neither a tensor specification nor a dictionary or list nesting more of them.
@@ -58,7 +66,10 @@ def create_torch_inputs(shape: Any, *, batch_size: int = 1) -> Any:
             float_default=torch.rand,
             int_default=torch.zeros,
         )
-        return initializer((batch_size, *node.SHAPE), dtype=DTYPES[node.DTYPE])
+        dtype = DTYPES[node.DTYPE]
+        if torch.get_default_device().type == "meta" and dtype in (torch.float16, torch.bfloat16):
+            dtype = torch.float32
+        return initializer((batch_size, *node.SHAPE), dtype=dtype)
     if isinstance(node, Mapping):
         return {k: create_torch_inputs(v, batch_size=batch_size) for k, v in node.items()}
     return [create_torch_inputs(v, batch_size=batch_size) for v in node]
@@ -196,73 +207,29 @@ class TorchTrainer(BaseTrainer[torch.nn.Module]):
 
 @dataclass(kw_only=True, slots=True)
 class TorchBestCriterion(BestCriterion[torch.nn.Module]):
-    """A callback to track the best criterion during training or validation for PyTorch models."""
-
-    @classmethod
-    def from_criteria(
-        cls,
-        higher_criteria: Sequence[str],
-        lower_criteria: Sequence[str],
-        save_criteria: Collection[str],
-        logger: Logger,
-        strategy: DistributedStrategy,
-    ) -> list[Self]:
-        """Build one monitor per criterion, each logging its best value through *logger*.
-
-        Criteria named in *save_criteria* also save the model states that reached the best value,
-        produced through *strategy*. Ranks that write nothing pass a :class:`NullLogger`.
-        """
-        monitors: list[Self] = []
-        for target in higher_criteria:
-            best = cls(target=target, mode="max")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        for target in lower_criteria:
-            best = cls(target=target, mode="min")
-            best.callbacks.append(_BestLogger(logger=logger, save=target in save_criteria, strategy=strategy))
-            monitors.append(best)
-        return monitors
-
-
-@dataclass(kw_only=True, slots=True)
-class _BestLogger:
-    """Log the best value of a criterion, and save the models that reached it when asked to."""
-
-    logger: Logger
-    """The logger the best values and model states are written through; a NullLogger on non-writing ranks."""
-
-    save: bool
-    """Whether to also save the model states that reached the best value."""
-
-    strategy: DistributedStrategy
-    """The strategy producing the model states to save."""
-
-    def on_best(self, info: BaseInfo[torch.nn.Module], best: BestCriterion[torch.nn.Module]) -> None:
-        """Log the best value, and save the states of the info's models when this epoch reached it."""
-        name = f"best_{best.target}"
-        self.logger.log_metric(name, best.value, step=info.epoch)
-        if self.save and info.step == best.step:
-            self.logger.log_state_dict(self.strategy.state_dict(dict(info.models))["models"], name)
+    """Track the best training or validation criterion for Torch models."""
 
 
 @dataclass(kw_only=True, slots=True)
 class TrainingStateSaver:
-    """Callback saving models, optimizers, grad scalers, and loop counters through a logger."""
+    """Publish one set of inference weights and its matching resume data per epoch."""
 
     logger: Logger
-    """The logger the training-state artifacts are written through; a NullLogger on non-writing ranks."""
-
     strategy: DistributedStrategy
-    """The strategy producing the model and optimizer states to save."""
+    bests: Sequence[TorchBestCriterion] = ()
+    dcp: bool | None = None
 
     def on_epoch_end(self, info: BaseInfo[torch.nn.Module]) -> None:
-        """Save the full training state of the finished epoch, so a run can be resumed from it."""
-        learner = cast("TorchTrainer", info).learner
-        states = self.strategy.state_dict(dict(info.models), learner.optimizers, learner.optimizer_models)
-        states.setdefault("optimizers", {})
-        states["grad_scalers"] = {n: s.state_dict() for n, s in getattr(learner, "grad_scalers", {}).items()}
-        states["meta"] = {"epoch": info.epoch, "step": info.step, "update": info.update}
-        self.logger.log_state_dict(states, "training_state")
+        """Publish the completed epoch using the selected checkpoint format."""
+        sharded = (
+            self.dcp
+            if self.dcp is not None
+            else isinstance(self.strategy, (FullyShardedDataParallelStrategy, TensorParallelStrategy))
+        )
+        with checkpoints.saving(
+            self.logger, self.bests, storage="dcp" if sharded else "pt", strategy=self.strategy
+        ) as path:
+            save_checkpoint(path, cast("TorchTrainer", info), self.strategy, sharded=sharded)
 
 
 def restore_training_state(
@@ -274,32 +241,15 @@ def restore_training_state(
     start_epoch: int,
     logger: Logger,
     is_main: bool = True,
+    bests: Sequence[TorchBestCriterion] = (),
 ) -> int:
-    """Load the resumed state into the models, optimizers and gradient scalers, and return the epoch to continue at.
+    """Restore a freshly constructed learner on all ranks and return the next epoch.
 
-    The saved epoch wins over *start_epoch*. The logger owns the reference format
-    and only rank 0 holds a real one: the `NullLogger` ranks fetch nothing and take the state from
-    the strategy's broadcast.
-
-    Args:
-        resume (str): The training state reference, in whatever form *logger* accepts.
-        strategy (DistributedStrategy): The strategy loading the state into the live modules.
-        models (Mapping[str, torch.nn.Module]): The live models to restore into.
-        learner (Learner[torch.nn.Module]): The learner owning the optimizers and gradient scalers to restore into.
-        start_epoch (int): The epoch the command line asked for, reported when the state overrides it.
-        logger (Logger): The logger the state is fetched through.
-        is_main (bool): Whether this process logs the override message.
-
-    Returns:
-        int: The epoch to continue at: the saved one plus one.
+    Each rank starts a new accumulation window. Use fresh FSDP modules so that no
+    unsynchronized gradients from an earlier backward survive in the process.
     """
-    state = strategy.load_state_dict(
-        models, learner.optimizers, learner.optimizer_models, logger.fetch_training_state(resume)
-    )
-    for scaler_name, scaler in getattr(learner, "grad_scalers", {}).items():
-        if state.get("grad_scalers", {}).get(scaler_name):
-            scaler.load_state_dict(state["grad_scalers"][scaler_name])
-    meta = state["meta"]
+    with checkpoints.loading(logger, resume, bests, formats=("pt", "dcp"), strategy=strategy) as (path, storage):
+        meta = load_checkpoint(path, storage == "dcp", strategy, models, learner)
     learner.restore_counters(int(meta["step"]), int(meta["update"]))
     resumed_epoch = int(meta["epoch"]) + 1
     if start_epoch != 1 and is_main:

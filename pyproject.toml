@@ -21,7 +21,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "structcast>=2.1.0",
+    "structcast>=3.0.0",
     "jinja2>=3.1.6",
     "pydantic>=2.12.5",
     "ruamel-yaml[jinja2]>=0.19.1",
@@ -44,11 +44,11 @@ scm = "structcast_model.commands.main:app"
 # The TensorFlow extras install dependencies only: TensorFlow is reachable as a Keras backend, and no
 # builder or trainer targets it directly.
 # The JAX extras carry the flax/optax/orbax stack the flax builders and training workflow generate code against.
-jax-cpu = ["flax>=0.12.6", "jax[cpu]>=0.9.0.1", "optax>=0.2.6", "orbax-checkpoint>=0.11.20"]
-jax-cu12 = ["flax>=0.12.6", "jax[cuda12]>=0.9.0.1", "optax>=0.2.6", "orbax-checkpoint>=0.11.20"]
-jax-cu13 = ["flax>=0.12.6", "jax[cuda13]>=0.9.0.1", "optax>=0.2.6", "orbax-checkpoint>=0.11.20"]
-torch-cpu = ["timm>=1.0.0,<2.0.0", "torch>=2.0.0", "torchvision>=0.15.0"]
-torch-cu118 = ["timm>=1.0.0,<2.0.0", "torch>=2.0.0", "torchvision>=0.15.0"]
+jax-cpu = ["flax>=0.12.8", "jax[cpu]>=0.10.0", "optax>=0.2.6", "orbax-checkpoint>=0.11.30"]
+jax-cu12 = ["flax>=0.12.8", "jax[cuda12]>=0.10.0", "optax>=0.2.6", "orbax-checkpoint>=0.11.30"]
+jax-cu13 = ["flax>=0.12.8", "jax[cuda13]>=0.10.0", "optax>=0.2.6", "orbax-checkpoint>=0.11.30"]
+torch-cpu = ["timm>=1.0.0,<2.0.0", "torch>=2.5.0", "torchvision>=0.20.0"]
+torch-cu118 = ["timm>=1.0.0,<2.0.0", "torch>=2.5.0", "torchvision>=0.20.0"]
 torch-cu126 = ["timm>=1.0.0,<2.0.0", "torch>=2.6.0", "torchvision>=0.21.0"]
 torch-cu128 = ["timm>=1.0.0,<2.0.0", "torch>=2.7.0", "torchvision>=0.22.0"]
 torch-cu130 = ["timm>=1.0.0,<2.0.0", "torch>=2.9.0", "torchvision>=0.24.0"]
@@ -57,8 +57,8 @@ tf-cu12 = ["tensorflow[and-cuda]>=2.20.0"]
 keras-jax-cpu = ["keras>=3.13.2", "structcast-model[jax-cpu]"]
 keras-jax-cu12 = ["keras>=3.13.2", "structcast-model[jax-cu12]"]
 keras-jax-cu13 = ["keras>=3.13.2", "structcast-model[jax-cu13]"]
-keras-torch-cpu = ["keras>=3.13.2", "timm>=1.0.0,<2.0.0", "torch>=2.0.0", "torchvision>=0.15.0"]
-keras-torch-cu118 = ["keras>=3.13.2", "timm>=1.0.0,<2.0.0", "torch>=2.0.0", "torchvision>=0.15.0"]
+keras-torch-cpu = ["keras>=3.13.2", "timm>=1.0.0,<2.0.0", "torch>=2.5.0", "torchvision>=0.20.0"]
+keras-torch-cu118 = ["keras>=3.13.2", "timm>=1.0.0,<2.0.0", "torch>=2.5.0", "torchvision>=0.20.0"]
 keras-torch-cu126 = ["keras>=3.13.2", "timm>=1.0.0,<2.0.0", "torch>=2.6.0", "torchvision>=0.21.0"]
 keras-torch-cu128 = ["keras>=3.13.2", "timm>=1.0.0,<2.0.0", "torch>=2.7.0", "torchvision>=0.22.0"]
 keras-torch-cu130 = ["keras>=3.13.2", "timm>=1.0.0,<2.0.0", "torch>=2.9.0", "torchvision>=0.24.0"]
@@ -67,8 +67,8 @@ keras-tf-cu12 = ["keras>=3.13.2", "structcast-model[tf-cu12]"]
 all-cpu = [
     "structcast-model[jax-cpu]",
     "timm>=1.0.0,<2.0.0",
-    "torch>=2.0.0",
-    "torchvision>=0.15.0",
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
     "structcast-model[tf-cpu]",
     "keras>=3.13.2",
 ]

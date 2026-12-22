@@ -451,7 +451,7 @@ def _exchange(variable: keras.Variable, average: keras.Variable) -> None:
     average.assign(held)
 
 
-def _ema_pairs(optimizers: Sequence[keras.optimizers.Optimizer]) -> list[tuple[keras.Variable, keras.Variable]]:
+def ema_pairs(optimizers: Sequence[keras.optimizers.Optimizer]) -> list[tuple[keras.Variable, keras.Variable]]:
     """List the (variable, average) pairs one swap should trade, in the order it trades them.
 
     Three things are skipped, each for a reason a swap cannot recover from:
@@ -488,13 +488,13 @@ def swap_ema_weights(optimizers: Sequence[keras.optimizers.Optimizer]) -> None:
 
     A Keras optimizer blends its EMA into `_model_variables_moving_average` on every `apply` and
     only writes it back into the weights at `finalize_variable_values`, so a flow reading the
-    variables as they stand reports the raw weights. Called before an inference flow and again after
-    it -- which is what a generated learner's `inference_step` does, under a `try`/`finally` -- this
-    runs the flow on the average and leaves the weights exactly as it found them.
+    variables as they stand reports the raw weights. The trainer swaps around a validation stage.
+    Outside that stage, a generated learner swaps around its standalone inference call. Both
+    restore the trained variables even if evaluation raises.
 
     It is all-or-nothing: a swap that fails partway -- an allocation failure inside the copy, above
     all -- puts back what it had already traded before re-raising, because the caller's `finally`
-    only knows how to undo a swap that finished. What is not traded is listed by `_ema_pairs`.
+    only knows how to undo a swap that finished. What is not traded is listed by `ema_pairs`.
 
     Args:
         optimizers: The built optimizers whose average to swap in, each already unwrapped from any
@@ -502,7 +502,7 @@ def swap_ema_weights(optimizers: Sequence[keras.optimizers.Optimizer]) -> None:
             average, so only the inner optimizer has one. An optimizer without an EMA has no
             averages to pair against and raises rather than passing silently.
     """
-    pairs = _ema_pairs(optimizers)
+    pairs = ema_pairs(optimizers)
     traded = 0
     try:
         for variable, average in pairs:
@@ -578,6 +578,7 @@ __all__ = [
     "JaxAdapter",
     "TensorFlowAdapter",
     "TorchAdapter",
+    "ema_pairs",
     "select_backend_adapter",
     "swap_ema_weights",
 ]

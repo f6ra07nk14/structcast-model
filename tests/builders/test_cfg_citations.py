@@ -1,7 +1,7 @@
 """The shipped templates, and what a builder makes of them, cite no repository document.
 
 A `cfg/` template is documentation the user reads and copies: it arrives in an editor, often outside
-a checkout of this repository, so `docs/adr/...` and `CONTEXT.md` name nothing the reader can open
+a checkout of this repository, so repository-specific citations name nothing the reader can open
 and a comment leaning on one leaves a rule without its reason. `REFERENCE.md` is the exception the
 templates may point at, since it ships with them. The same rule already holds for the emitted code
 of one fixture per framework; what is asserted here is that it holds for the templates themselves

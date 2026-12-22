@@ -2,13 +2,18 @@
 
 import ast
 from collections import defaultdict
+from copy import deepcopy
 from functools import reduce
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
+import json
+import os
 from pathlib import Path
 from re import findall
+import subprocess
+import sys
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from structcast.core.exceptions import SpecError
@@ -23,10 +28,13 @@ from structcast_model.builders.base import (
     OptimizerSegment,
 )
 from structcast_model.builders.constants import BOUND_CALLABLE_PREFIX
+from structcast_model.builders.flax import FlaxLearnerBuilder
+from structcast_model.builders.keras import KerasLearnerBuilder
 from structcast_model.builders.schema import Parameters, UserLayer
 from structcast_model.builders.torch import TorchBuilder, TorchLayerIntermediate, TorchLearnerBuilder
-from structcast_model.builders.utils import resolve_getter, resolve_object
-from tests import CFG_DIR
+from structcast_model.builders.utils import resolve_getter, resolve_object, statement_names
+from structcast_model.utils.base import load_any
+from tests import CFG_DIR, FIXTURES_DIR
 
 if TYPE_CHECKING:
     from structcast_model.builders.base import _Intermediate
@@ -164,6 +172,18 @@ def test_resolve_getter_rejects_unknown_identifier(monkeypatch: pytest.MonkeyPat
     imports: defaultdict[str, set[str | None]] = defaultdict(set)
     with pytest.raises(SpecError, match="Unsupported spec identifier"):
         resolve_getter(imports, "x")
+
+
+def test_statement_names_follow_the_statement_once_each() -> None:
+    """Every learner builder emits flow parameters, returns and unpacking in this order, so it is the YAML's.
+
+    A nested target is stored left to right as it is written, not in the breadth-first order of `ast.walk`
+    (`last` before `left`), nor sorted, nor in a set's order, which follows `PYTHONHASHSEED`. A name read
+    twice counts once, at its first read; a walrus or a comprehension variable takes its place as written.
+    """
+    assert statement_names("((left, right), last) = ((x, y), x)") == (["x", "y"], ["left", "right", "last"])
+    assert statement_names("out = f(b, a, b)") == (["f", "b", "a"], ["out"])
+    assert statement_names("out = [(z := w * k) for k in ks]") == (["w", "k", "ks"], ["out", "z", "k"])
 
 
 def test_base_model_builder_from_path_and_user_defined_entry() -> None:
@@ -598,7 +618,7 @@ def test_torch_learner_builder_with_accumulate_gradients() -> None:
     intermediate = TorchLearnerBuilder(raw=raw)()
     scripts = intermediate._get_scripts()
     combined = "\n".join(scripts)
-    assert "__need_update__ = self._steps % 4 == 0" in combined
+    assert "__need_update__ = (self._steps - self._accumulation_start) % 4 == 0" in combined
 
 
 def test_torch_learner_builder_with_extra_kwargs() -> None:
@@ -634,3 +654,186 @@ def test_intermediate_get_scripts_raises_not_implemented() -> None:
     inter = _BareIntermediate(classname="Test", imports={})
     with pytest.raises(NotImplementedError, match="_get_scripts"):
         inter._get_scripts()
+
+
+# ---------------------------------------------------------------------------
+# Flow outputs: one rendering shared by every learner builder
+# ---------------------------------------------------------------------------
+
+LEARNER_BUILDERS: dict[str, type[BaseLearnerBuilder[Any]]] = {
+    "torch": TorchLearnerBuilder,
+    "flax": FlaxLearnerBuilder,
+    "keras": KerasLearnerBuilder,
+}
+NESTED_STEP = ["eval: ((x, y), x)", [["first", "second"], "third"], None]
+
+
+def _linear_learner(framework: str) -> tuple[dict[str, Any], str]:
+    """Load the framework's single-segment learner fixture, a model on inputs `x` and `y`."""
+    path = FIXTURES_DIR / "cfg" / framework / "LinearLearner.yaml"
+    return load_any(path), str(path)
+
+
+def _cross_segment_learner(framework: str) -> tuple[dict[str, Any], str]:
+    """Add a nested target to the fixture's segment and a second segment reading all of its names."""
+    raw, path = _linear_learner(framework)
+    first = raw["LEARNERS"][0]
+    first["FLOW"].append(["eval: ((x, y), x)", [["left", "right"], "last"], None])
+    later = {key: deepcopy(value) for key, value in first.items() if key != "INFERENCE_FLOW"}
+    later.update(NAME="optimizer_b", LOSS="carried", FLOW=[["eval: left + right + last", "carried", None]])
+    raw["LEARNERS"].append(later)
+    return raw, path
+
+
+def _flow_function(script: str, name: str) -> ast.FunctionDef:
+    (function,) = [n for n in ast.walk(ast.parse(script)) if isinstance(n, ast.FunctionDef) and n.name == name]
+    return function
+
+
+@pytest.mark.parametrize("framework", list(LEARNER_BUILDERS))
+def test_every_backend_renders_nested_singleton_and_mapping_outputs_alike(framework: str) -> None:
+    """The base renders the flow outputs once, so each backend stores the same names in the same order.
+
+    A nested target unpacks by its declared structure: flattened to `first, second, third` it would fail
+    to unpack the pair on the first batch. A one-name list binds the whole value, as it always has. A
+    mapping is read through a generated temporary, one key per stored name. The checks of each backend
+    -- reserved names, read-before-write, the values a segment returns -- see the names in a target
+    only through `stored_names`, so a learner output stored inside one must still leave the training flow.
+    """
+    raw, path = _linear_learner(framework)
+    raw["OUTPUTS"] = ["loss", "second"]
+    steps = [NESTED_STEP, ["eval: x", ["single"], None], ["eval: {'a': x, 'b': y}", {"pa": "a", "pb": "b"}, None]]
+    for flow in ("FLOW", "INFERENCE_FLOW"):
+        raw["LEARNERS"][0][flow][:0] = deepcopy(steps)
+    built = LEARNER_BUILDERS[framework](raw=raw, current_path=path)()
+
+    rendered = [
+        ("((x, y), x)", "((first, second), third)", None),
+        ("x", "(single)", None),
+        ("{'a': x, 'b': y}", "tmp_output", None),
+        ("tmp_output['a']", "pa", None),
+        ("tmp_output['b']", "pb", None),
+    ]
+    assert built.flow[: len(rendered)] == rendered
+    # Each mapping step keeps a temporary of its own, so two expansions never read each other's value.
+    assert built.inference_flow[: len(rendered)] == [
+        *rendered[:2],
+        ("{'a': x, 'b': y}", "tmp_1_output", None),
+        ("tmp_1_output['a']", "pa", None),
+        ("tmp_1_output['b']", "pb", None),
+    ]
+    assert built.stored_names("((first, second), third)") == ["first", "second", "third"]
+    assert built.stored_names("(single)") == ["single"]
+    assert built.stored_names("tmp_output") == ["tmp_output"]
+    script = built.scripts[-1]
+    assert "((first, second), third) = ((x, y), x)" in script
+    assert "(single) = x" in script
+    returned = _flow_function(script, "_flow_optimizer").body[-1]
+    assert isinstance(returned, ast.Return)
+    assert "second" in {n.id for n in ast.walk(returned) if isinstance(n, ast.Name)}
+
+
+@pytest.mark.parametrize(
+    ("framework", "flow", "message"),
+    [
+        ("flax", "FLOW", 'Optimizer "optimizer" reads "second" before its own FLOW stores it'),
+        ("flax", "INFERENCE_FLOW", 'INFERENCE_FLOW reads "second" before it stores it'),
+        ("keras", "FLOW", 'Optimizer "optimizer" reads "second" before its own FLOW stores it'),
+    ],
+)
+def test_a_name_read_before_its_nested_target_stores_it_is_rejected(framework: str, flow: str, message: str) -> None:
+    """A flow is emitted as one function, so a name its nested target stores is local to all of it.
+
+    Reading it first is valid Python that raises `UnboundLocalError` on the first batch, so the order
+    has to be refused while the script is still being generated -- for a name inside a target too.
+    """
+    raw, path = _linear_learner(framework)
+    raw["LEARNERS"][0][flow][:0] = [["eval: second", "early", None], NESTED_STEP]
+    with pytest.raises(SpecError, match=message):
+        # `scripts` is a cached property: binding it is what runs the emission being rejected here.
+        _ = LEARNER_BUILDERS[framework](raw=raw, current_path=path)().scripts
+
+
+@pytest.mark.parametrize(
+    ("framework", "message"),
+    [
+        ("torch", 'A FLOW of the learner stores "optimizer"'),
+        ("flax", 'A FLOW of the learner stores "optimizer"'),
+        ("keras", 'Name "optimizer" is reserved'),
+    ],
+)
+def test_a_nested_target_cannot_store_the_optimizer(framework: str, message: str) -> None:
+    """A name inside an unpacking target is a store like any other, so it cannot rebind the optimizer.
+
+    The steps read the optimizer by name; a flow overwriting it would hand the update a batch value.
+    """
+    raw, path = _linear_learner(framework)
+    raw["LEARNERS"][0]["FLOW"].append(["eval: ((x, x), x)", [["first", "optimizer"], "last"], None])
+    with pytest.raises(SpecError, match=message):
+        _ = LEARNER_BUILDERS[framework](raw=raw, current_path=path)().scripts
+
+
+@pytest.mark.parametrize(
+    ("framework", "rejection"),
+    [
+        ("torch", None),
+        ("flax", None),
+        ("keras", 'Optimizer "optimizer_b" reads "left" before its own FLOW stores it'),
+    ],
+)
+def test_a_later_segment_reads_nested_names_only_where_the_backend_passes_them(
+    framework: str, rejection: str | None
+) -> None:
+    """Torch and Flax hand what an earlier segment stored to a later one; Keras cannot.
+
+    The torch and flax steps call the segments in order and pass the stored values on as parameters, so
+    every name of a nested target has to reach the later flow. A Keras segment is called on the batch
+    alone, so the same read must be refused instead of failing with a `NameError` on the first batch.
+
+    The names travel in the order the YAML writes them: the earlier flow returns a target's names as it
+    declares them, the later flow takes them as its step reads them -- not sorted, not in a set's order.
+    """
+    raw, path = _cross_segment_learner(framework)
+    builder = LEARNER_BUILDERS[framework](raw=raw, current_path=path)
+    if rejection is not None:
+        with pytest.raises(SpecError, match=rejection):
+            _ = builder().scripts
+        return
+    script = builder().scripts[-1]
+    nested = {"left", "right", "last"}
+    returned = _flow_function(script, "_flow_optimizer").body[-1]
+    assert [n.id for n in ast.walk(returned) if isinstance(n, ast.Name) and n.id in nested] == ["left", "right", "last"]
+    passed = _flow_function(script, "_flow_optimizer_b").args.args
+    assert [arg.arg for arg in passed if arg.arg in nested] == ["left", "right", "last"]
+
+
+@pytest.mark.parametrize("seed", ["0", "3"])
+def test_torch_renders_the_cross_segment_names_in_yaml_order_in_every_process(seed: str) -> None:
+    """The generated torch learner is the same script whatever `PYTHONHASHSEED` its builder ran under.
+
+    The earlier flow returns the names of its nested target as the YAML declares them, the step unpacks
+    them in that order, and the later flow takes and is called with them as its step reads them. Under
+    a set's order, seeds 0 and 3 each rendered the names in another order. A fresh interpreter is the
+    only way to choose the seed: the test session's own is fixed before any test runs.
+    """
+    raw, path = _cross_segment_learner("torch")
+    render = (
+        "import json, sys; from structcast_model.builders.torch import TorchLearnerBuilder; "
+        "raw, path = json.load(sys.stdin); print(TorchLearnerBuilder(raw=raw, current_path=path)().scripts[-1])"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", render],
+        input=json.dumps([raw, path]),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONHASHSEED": seed},
+    )
+    assert result.returncode == 0, result.stderr
+    lines = {line.strip() for line in result.stdout.splitlines()}
+    assert {
+        "return loss, left, right, last",
+        "loss, left, right, last = self._flow_optimizer(__need_update__, x, y, **kwargs)",
+        "def _flow_optimizer_b(__need_update__, left, right, last, **kwargs):",
+        "carried = self._flow_optimizer_b(__need_update__, left, right, last, **kwargs)",
+    } - lines == set()

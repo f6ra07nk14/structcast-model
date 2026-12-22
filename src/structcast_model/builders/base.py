@@ -35,6 +35,49 @@ from structcast_model.builders.utils import resolve_getter, resolve_object
 from structcast_model.utils.base import load_any, to_pascal, to_snake, unique
 
 
+def _render_assignment(
+    unit: LayerBehavior,
+    name: str | None,
+    naming: AutoName,
+    imports: defaultdict[str, set[str | None]],
+    assignments: dict[str, list[str]] | None = None,
+) -> list[tuple[str, str, str | None]]:
+    """Render a call and record destructured targets in their assignment order."""
+    if unit.INPUTS is None and unit.OUTPUTS is None:
+        return []
+    if unit.INPUTS is None or unit.OUTPUTS is None:
+        raise SpecError(
+            "Both INPUTS and OUTPUTS must be specified together in the training/inference flow "
+            f"but got: {unit.model_dump()}"
+        )
+    raw = unit.INPUTS.model_dump()
+    if isinstance(raw, dict):
+        inputs = ", ".join(f"{k}={resolve_getter(imports, v)}" for k, v in raw.items())
+    elif isinstance(raw, (list, tuple)):
+        inputs = ", ".join(resolve_getter(imports, v) for v in raw)
+    else:
+        inputs = resolve_getter(imports, raw)
+    if isinstance(unit.OUTPUTS.spec, dict):
+        tmp = f"{name or naming('tmp')}_output"
+        return [
+            (inputs, tmp, name),
+            *((resolve_getter(imports, v, tmp), k, None) for k, v in unit.OUTPUTS.model_dump().items()),
+        ]
+
+    names: list[str] = []
+
+    def target(spec: SpecIntermediate | list[Any]) -> str:
+        if isinstance(spec, SpecIntermediate):
+            names.append(spec.value[0])
+            return spec.value[0]
+        return f"({', '.join(target(child) for child in spec)})"
+
+    output = target(unit.OUTPUTS.spec)
+    if assignments is not None and isinstance(unit.OUTPUTS.spec, list):
+        assignments[output] = names
+    return [(inputs, output, name)]
+
+
 def _merge_imports(*imports_list: dict[str, set[str | None]]) -> dict[str, set[str | None]]:
     merged: dict[str, set[str | None]] = defaultdict(set)
     for imports in imports_list:
@@ -402,16 +445,6 @@ class BaseModelBuilder(Generic[LayerIntermediateT]):
         layers: dict[str, LayerIntermediate | str] = {}
         naming = AutoName("_")
 
-        def _inputs(raw: Any) -> str:
-            if isinstance(raw, dict):
-                return ", ".join(f"{k}={resolve_getter(imports, v)}" for k, v in raw.items())
-            if isinstance(raw, (list, tuple)):
-                return ", ".join(resolve_getter(imports, v) for v in raw)
-            return resolve_getter(imports, raw)
-
-        def _outputs(raw: SpecIntermediate | list[SpecIntermediate]) -> str:
-            return raw.value[0] if isinstance(raw, SpecIntermediate) else f"({', '.join(_outputs(r) for r in raw)})"
-
         def _create_flow(units: list[LayerBehavior]) -> list[tuple[str, str, str | None]]:
             flow: list[tuple[str, str, str | None]] = []
             subinst: LayerIntermediate | str
@@ -428,19 +461,7 @@ class BaseModelBuilder(Generic[LayerIntermediateT]):
                     if (name := unit.NAME or naming(to_snake(subclassname))) in layers:
                         raise SpecError(f'Duplicate layer name "{name}" found in the flow.')
                     layers[name] = subinst
-                if unit.INPUTS is not None and unit.OUTPUTS is not None:
-                    inp = _inputs(unit.INPUTS.model_dump())
-                    if isinstance(unit.OUTPUTS.spec, dict):
-                        flow.append((inp, (tmpname := f"{name or naming('tmp')}_output"), name))
-                        for key, value in unit.OUTPUTS.model_dump().items():
-                            flow.append((resolve_getter(imports, value, tmpname), key, None))
-                    else:
-                        flow.append((inp, _outputs(unit.OUTPUTS.spec), name))
-                elif unit.INPUTS is not None or unit.OUTPUTS is not None:
-                    raise SpecError(
-                        f"Both INPUTS and OUTPUTS must be specified together in the training/inference flow "
-                        f"but got: {unit.model_dump()}"
-                    )
+                flow.extend(_render_assignment(unit, name, naming, imports))
             return flow
 
         structured_output = module.STRUCTURED_OUTPUT if forced_structured_output is None else forced_structured_output
@@ -508,6 +529,13 @@ class LearnerIntermediate(_Intermediate, Generic[OptimizerSegmentT]):
     others: dict[str, str]
     """Other instances used in the learner that are not layers, where the keys are the instance names and
     the values are the string representations of the instances to be used directly in the script."""
+
+    assignments: dict[str, list[str]] = Field(default_factory=dict)
+    """Names in each unpacking target, in source order."""
+
+    def stored_names(self, output: str) -> list[str]:
+        """Return the ordered names assigned by a flow step."""
+        return self.assignments.get(output, [output])
 
     flow: list[tuple[str, str, str | None] | OptimizerSegmentT]
     """The forward flow during training, where each element is either a tuple of the form (input, output, layer)
@@ -703,15 +731,7 @@ class BaseLearnerBuilder(Generic[LearnerIntermediateT]):
             others[layer] = layer
         self._register_shadow_models(imports, module, naming, others)
 
-        def _inputs(raw: Any) -> str:
-            if isinstance(raw, dict):
-                return ", ".join(f"{k}={resolve_getter(imports, v)}" for k, v in raw.items())
-            if isinstance(raw, (list, tuple)):
-                return ", ".join(resolve_getter(imports, v) for v in raw)
-            return resolve_getter(imports, raw)
-
-        def _outputs(raw: SpecIntermediate | list[SpecIntermediate]) -> str:
-            return raw.value[0] if isinstance(raw, SpecIntermediate) else f"({', '.join(_outputs(r) for r in raw)})"
+        assignments: dict[str, list[str]] = {}
 
         def _create_flow(units: list[LayerBehavior]) -> list[tuple[str, str, str | None]]:
             flow: list[tuple[str, str, str | None]] = []
@@ -728,19 +748,7 @@ class BaseLearnerBuilder(Generic[LearnerIntermediateT]):
                     if (name := unit.NAME or naming(to_snake(subclassname))) in layers or name in others:
                         raise SpecError(f'Duplicate layer name "{name}" found in the flow.')
                     layers[name] = subinst
-                if unit.INPUTS is not None and unit.OUTPUTS is not None:
-                    inp = _inputs(unit.INPUTS.model_dump())
-                    if isinstance(unit.OUTPUTS.spec, dict):
-                        flow.append((inp, (tmpname := f"{name or naming('tmp')}_output"), name))
-                        for key, value in unit.OUTPUTS.model_dump().items():
-                            flow.append((resolve_getter(imports, value, tmpname), key, None))
-                    else:
-                        flow.append((inp, _outputs(unit.OUTPUTS.spec), name))
-                elif unit.INPUTS is not None or unit.OUTPUTS is not None:
-                    raise SpecError(
-                        f"Both INPUTS and OUTPUTS must be specified together in the training/inference flow "
-                        f"but got: {unit.model_dump()}"
-                    )
+                flow.extend(_render_assignment(unit, name, naming, imports, assignments))
             return flow
 
         learner_flow: list[tuple[str, str, str | None] | OptimizerSegment] = []
@@ -762,6 +770,7 @@ class BaseLearnerBuilder(Generic[LearnerIntermediateT]):
             outputs=module.OUTPUTS,
             layers=layers,
             others=others,
+            assignments=assignments,
             flow=learner_flow,
             inference_flow=inference_flow,
             **self._intermediate_fields(module),

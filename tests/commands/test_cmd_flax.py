@@ -30,7 +30,7 @@ from structcast_model.builders.flax import FlaxBuilder, FlaxLearnerBuilder
 from structcast_model.commands.cmd_flax import app
 from structcast_model.flax.distributed import FlaxDistributedStrategy
 from structcast_model.flax.trainer import FlaxTrainer
-from structcast_model.loggers.state_backends import FlaxStateBackend
+from structcast_model.loggers.state_backends import load_checkpoint
 from structcast_model.utils.base import load_any
 from tests import CFG_DIR, FIXTURES_DIR
 from tests.fakes import CountingLearner
@@ -418,7 +418,15 @@ def test_train_end_to_end(tmp_path: Path, cli_runner: CliRunner, patterns: tuple
     assert [metric.step for metric in history] == [1, 2]
     assert history[1].value < history[0].value
     artifacts = {artifact.path for artifact in MlflowClient().list_artifacts(run.info.run_id)}
-    assert {"training_state.tar.gz", "best_val_loss.tar.gz", "arguments.yaml"} <= artifacts
+    assert "arguments.yaml" in artifacts
+    assert len([name for name in artifacts if name.startswith("checkpoint-")]) == 2
+    latest = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path, orbax=True)["meta"]["epoch"]
+    )
+    destination = tmp_path / "export"
+    exported = cli_runner.invoke(app, ["export", str(latest), str(destination)])
+    assert exported.exit_code == 0, exported.exception
+    assert (destination / "_METADATA").is_file()
     # Plain YAML, and the two entries the command computes rather than echoes back.
     (recorded,) = (tmp_path / "mlruns").rglob("arguments.yaml")
     arguments = safe_load(recorded.read_text())
@@ -503,7 +511,9 @@ def test_train_resumes_from_a_saved_training_state(
 ) -> None:
     """--resume continues at the epoch after the saved one, with the state the first run left."""
     _train(cli_runner, patterns, tmp_path, experiment="flax-resume", epochs=2, extra=["--compile", "true"])
-    (state,) = (tmp_path / "mlruns").rglob("training_state.tar.gz")
+    state = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path, orbax=True)["meta"]["epoch"]
+    )
     with caplog.at_level(logging.INFO, logger="structcast_model.flax.trainer"):
         _train(
             cli_runner,
@@ -519,6 +529,53 @@ def test_train_resumes_from_a_saved_training_state(
     assert [metric.step for metric in history] == [3]
     # Training continued from the restored weights rather than from a fresh initialization.
     assert history[0].value < first.data.metrics["loss"]
+
+
+def _checkpoints(tmp_path: Path) -> dict[int, tuple[Path, dict[str, Any]]]:
+    """Return every published checkpoint directory and its manifest, by the epoch it saved."""
+    return {
+        load_checkpoint(path, orbax=True)["meta"]["epoch"]: (path, json.loads((path / "manifest.json").read_text()))
+        for path in (tmp_path / "mlruns").rglob("checkpoint-*")
+    }
+
+
+def _val_loss(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Return the best record a manifest carries for `val_loss`."""
+    (record,) = (best for best in manifest["bests"] if best["target"] == "val_loss")
+    return record
+
+
+def test_train_records_the_best_of_each_epoch_and_resumes_it(
+    tmp_path: Path, cli_runner: CliRunner, patterns: tuple[str, str]
+) -> None:
+    """Each checkpoint carries the best so far, and a resumed run continues that best instead of restarting it.
+
+    The record of a `--save-criterion` is how the best weights are found later, so the monitors must
+    update before the epoch is saved -- otherwise the record shows the previous epoch, or nothing on the
+    first one -- and it must point at the checkpoint holding that value. A resume that restarted the
+    monitors would forget the saved best on any epoch that does not validate: the resumed run below
+    validates every second epoch, so its one epoch must carry over the saved record unchanged.
+    """
+    _train(cli_runner, patterns, tmp_path, experiment="flax-bests", epochs=2)
+    (run,) = _runs("flax-bests")
+    checkpoints = _checkpoints(tmp_path)
+    _, manifest = checkpoints[1]
+    first = _val_loss(manifest)
+    assert first["value"] == pytest.approx(MlflowClient().get_metric_history(run.info.run_id, "val_loss")[0].value)
+    assert first["reference"] == manifest["reference"]
+
+    state, saved = checkpoints[2]
+    _train(
+        cli_runner,
+        patterns,
+        tmp_path,
+        experiment="flax-bests",
+        epochs=3,
+        extra=["--resume", str(state), "--validation-frequency", "2"],
+    )
+
+    _, resumed = _checkpoints(tmp_path)[3]
+    assert _val_loss(resumed) == _val_loss(saved)
 
 
 def test_train_resumes_the_averaged_shadow_models_the_learner_declares(
@@ -545,8 +602,8 @@ def test_train_resumes_the_averaged_shadow_models_the_learner_declares(
         f"[_obj_, {{_addr_: {__name__}.linear_batches}}, {{_call_: {{count: 1}}}}]",
     ]
     _train(cli_runner, averaging, tmp_path, experiment="flax-ema-resume", epochs=1, extra=one_batch)
-    (first,) = (tmp_path / "mlruns").rglob("training_state.tar.gz")
-    saved = FlaxStateBackend().load(first)["models"]
+    (first,) = (tmp_path / "mlruns").rglob("checkpoint-*")
+    saved = load_checkpoint(first, orbax=True)["models"]
 
     _train(
         cli_runner,
@@ -557,8 +614,8 @@ def test_train_resumes_the_averaged_shadow_models_the_learner_declares(
         extra=[*one_batch, "--resume", str(first)],
     )
 
-    path = next(p for p in (tmp_path / "mlruns").rglob("training_state.tar.gz") if p != first)
-    resumed = FlaxStateBackend().load(path)["models"]
+    path = next(p for p in (tmp_path / "mlruns").rglob("checkpoint-*") if p != first)
+    resumed = load_checkpoint(path, orbax=True)["models"]
     expected = 0.5 * jnp.asarray(saved["ema_model"]["fc"]["kernel"]) + 0.5 * jnp.asarray(
         resumed["model"]["fc"]["kernel"]
     )
@@ -576,7 +633,9 @@ def test_train_warns_when_the_optimizer_pattern_changed_between_save_and_resume(
     with another, the loader names the segment.
     """
     _train(cli_runner, patterns, tmp_path, experiment="flax-rebuilt-optimizer", epochs=1)
-    (state,) = (tmp_path / "mlruns").rglob("training_state.tar.gz")
+    state = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"), key=lambda path: load_checkpoint(path, orbax=True)["meta"]["epoch"]
+    )
     raw = load_any(LEARNER_CFG)
     raw["LEARNERS"][0]["OPTIMIZER"][2] = {
         "_bind_": {"tx": ["_obj_", {"_addr_": "optax.sgd"}, {"_call_": {"learning_rate": 0.2}}]}
@@ -662,7 +721,7 @@ def test_train_refuses_a_learner_that_names_no_criteria(cli_runner: CliRunner, p
 
 
 def test_train_refuses_the_retired_none_spelling(cli_runner: CliRunner) -> None:
-    """The local "none" spelling of off was retired by ADR-0024, and must not come back silently.
+    """The string "none" is not a valid compile setting.
 
     One value grammar over every command is the decision: "none" is a bare YAML word, so the shared
     parser reads it as a path and fails to find it, exactly as `scm torch train` and every `time`
@@ -924,7 +983,7 @@ def test_train_shows_a_progress_bar_without_ci(
 def test_train_records_a_run_through_the_wandb_backend(
     tmp_path: Path, cli_runner: CliRunner, patterns: tuple[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """--logger wandb has to carry the Flax state backend, or the run writes a torch pickle of jax arrays."""
+    """Offline W&B queues a checkpoint artifact and closes the training run."""
     monkeypatch.setenv("WANDB_MODE", "offline")
     monkeypatch.setenv("WANDB_DIR", str(tmp_path))
     monkeypatch.setenv("WANDB_SILENT", "true")
@@ -933,7 +992,7 @@ def test_train_records_a_run_through_the_wandb_backend(
     _train(cli_runner, patterns, tmp_path, experiment="flax-wandb", epochs=1, extra=["--logger", "wandb"])
 
     assert wandb.run is None, "the command must close the run it opened"
-    assert list(tmp_path.rglob("training_state.tar.gz"))
+    assert list(tmp_path.rglob("*.wandb"))
     assert list(tmp_path.rglob("arguments.yaml"))
 
 

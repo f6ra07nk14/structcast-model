@@ -12,6 +12,7 @@ on its own and a step that updates nothing still produces a plausible-looking cu
 
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from shutil import copytree
 from types import ModuleType
 from typing import Any
 
@@ -21,7 +22,10 @@ import pytest
 import keras
 from structcast_model.base_trainer import BaseInfo, Learner, SimpleDataProvider
 from structcast_model.builders.keras import KerasBuilder, KerasLearnerBuilder
-from structcast_model.keras.trainer import KerasTracker, KerasTrainer, initial_model
+from structcast_model.keras import KerasDistributedStrategy, KerasTrainingStateSaver, restore_training_state
+from structcast_model.keras.trainer import KerasBestCriterion, KerasTracker, KerasTrainer, initial_model
+from structcast_model.loggers.base import NullLogger
+from structcast_model.loggers.state_backends import KerasStateBackend
 from structcast_model.utils.base import load_any
 from tests import FIXTURES_DIR
 
@@ -242,8 +246,7 @@ def test_the_trainer_update_counter_counts_real_optimizer_applies(tmp_path: Path
     """Driven by the trainer, a window of two moves the variables -- and the counter -- every second step.
 
     `BaseInfo.update` feeds every `on_update` consumer, so it has to count optimizer applies, not
-    steps: 2 over an epoch of 4 steps, as the torch and flax learners report. ADR-0016 accepted the
-    divergence (4 there); counting from the optimizer's own counter removes it (`docs/adr/0018`).
+    steps: 2 over an epoch of 4 steps, as the torch and flax learners report.
     """
     model = _models(tmp_path)[0]
     learner = _learner_type(tmp_path, name="gated", parameters={"DEFAULT": {"accumulate_gradients": 2}})(model)
@@ -266,7 +269,7 @@ def test_two_accumulation_windows_in_one_learner_are_rejected_at_construction(tm
 
     The first optimizer's counter is the learner's clock; a second segment on another window would
     be mis-gated silently, so the generated `__init__` refuses instead, naming both values
-    (`docs/adr/0017` -- a ValueError, since generated scripts import no builder errors).
+    (a ValueError, since generated scripts import no builder errors).
     """
     raw = load_any(SEGMENTS_YAML)
     raw["LEARNERS"][0]["OPTIMIZER"][2]["_call_"]["gradient_accumulation_steps"] = 2
@@ -283,7 +286,7 @@ def test_the_optimizer_pattern_carries_the_clipping_that_replaces_clip(tmp_path:
 
     The rejection only helps if the substitute it names actually arrives: the OPTIMIZER pattern is
     emitted as written, so a builder that reformatted its keyword arguments would drop the clipping
-    silently and the guidance would send readers to a dead end (`docs/adr/0016`).
+    silently and the guidance would send readers to a dead end.
     """
     raw = load_any(LEARNER_YAML)
     raw["LEARNERS"][0]["OPTIMIZER"] = [
@@ -326,8 +329,8 @@ def test_float16_skip_steps_are_reported_truthfully_by_has_updated(tmp_path: Pat
 
     Under a float16 policy the `LossScaleOptimizer` drops the apply when the scaled gradients
     overflow, and the inner optimizer's counter freezes. A pre-step prediction could not foresee
-    the overflow -- `docs/adr/0017` accepted that misreport -- but the post-step counter read asks
-    after the answer exists (`docs/adr/0018`): `steps` still counts every batch, `updates` counts
+    the overflow but the post-step counter read asks
+    after the answer exists: `steps` still counts every batch, `updates` counts
     only the applies that landed, and `has_updated` must agree, step by step, with whether the
     variables actually moved. The huge initial scale guarantees the very first steps skip.
     """
@@ -539,3 +542,131 @@ def test_inference_step_sees_what_the_last_training_step_wrote(tmp_path: Path) -
     after = float(keras.ops.convert_to_numpy(learner.inference_step(**BATCH)["loss"]))
 
     assert after < before
+
+
+def test_validation_holds_the_average_across_batches_and_restores_after_failure(tmp_path: Path) -> None:
+    """Callbacks see the same average as each validation step, even when evaluation is interrupted."""
+    model = _models(tmp_path)[0]
+    learner = _averaged(tmp_path, "stage")(model)
+    for _ in range(3):
+        learner.training_step(**BATCH)
+    weights, averages = _values(model.trainable_variables), _averages(learner)
+
+    def batches() -> Any:
+        for _ in range(2):
+            assert _moved(averages, _values(model.trainable_variables)) == 0.0
+            yield BATCH
+        raise RuntimeError("dataset interrupted")
+
+    trainer = KerasTrainer(
+        learner=learner, tracker=KerasTracker.from_criteria(["loss"]), data=SimpleDataProvider(training_dataset=[BATCH])
+    )
+    with pytest.raises(RuntimeError, match="dataset interrupted"):
+        trainer.evaluate(batches())
+    assert _moved(weights, _values(model.trainable_variables)) == 0.0
+    assert _moved(averages, _averages(learner)) == 0.0
+
+
+@pytest.mark.parametrize("poisoned", [0, 2])
+def test_only_the_first_optimizer_controls_the_clock_when_one_segment_skips(tmp_path: Path, poisoned: int) -> None:
+    """A nonfinite gradient in one segment leaves the other optimizer free to apply."""
+    raw = {**load_any(SEGMENTS_YAML), "MIXED_PRECISION": {"initial_scale": 1.0}, "MIXED_PRECISION_TYPE": "float16"}
+    KerasLearnerBuilder(raw=raw, current_path=str(SEGMENTS_YAML))()(tmp_path / "scaled.py")
+    models = _models(tmp_path, 3)
+    weight = models[poisoned].trainable_variables[0]
+    weight.assign(np.full(weight.shape, np.nan, dtype="float32"))
+    learner = _load(tmp_path / "scaled.py", "scaled").Learner(*models)
+    learner.training_step(**BATCH)
+    counts = [int(keras.ops.convert_to_numpy(o.inner_optimizer.iterations)) for o in learner.optimizers.values()]
+    assert counts == ([0, 1] if poisoned == 0 else [1, 0])
+    assert learner.updates == counts[0]
+    assert learner.has_updated == bool(counts[0])
+
+
+def test_checkpoint_weights_match_ema_and_resume_continues_raw_updates(tmp_path: Path) -> None:
+    """An exported average and an exact next training step must use the same epoch snapshot."""
+
+    class Recorder(NullLogger):
+        def publish_checkpoint(self, directory: Path, reference: str) -> None:
+            copytree(directory, tmp_path / "saved")
+
+    keras.backend.clear_session()
+    learner_type = _averaged(tmp_path, "checkpoint")
+    model = _models(tmp_path)[0]
+    learner = learner_type(model)
+    strategy = KerasDistributedStrategy()
+    logger = Recorder()
+    trainer = KerasTrainer(
+        learner=learner,
+        tracker=KerasTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[BATCH] * 3),
+        callbacks=[KerasTrainingStateSaver(logger=logger, strategy=strategy)],
+    )
+    trainer.fit(epochs=1)
+    expected = _averages(learner)
+    learner.training_step(**BATCH)
+    keras.backend.clear_session()
+    fresh = _models(tmp_path)[0]
+    resumed = learner_type(fresh)
+    weights = KerasStateBackend().load(tmp_path / "saved" / "weights.npz")
+    strategy.load_state_dict(resumed.models, {}, None, weights)
+    assert _moved(expected, _values(fresh.trainable_variables)) == 0.0
+    restore_training_state(
+        resume=str(tmp_path / "saved"),
+        strategy=strategy,
+        models=resumed.models,
+        learner=resumed,
+        start_epoch=1,
+        logger=logger,
+    )
+    resumed.training_step(**BATCH)
+    assert _moved(_values(model.trainable_variables), _values(fresh.trainable_variables)) == 0.0
+    assert _moved(_averages(learner), _averages(resumed)) == 0.0
+
+
+def test_the_best_validation_score_belongs_to_the_weights_the_checkpoint_ships(tmp_path: Path) -> None:
+    """The validated weights are the saved ones, and the resume data keeps the weights training stepped.
+
+    An averaging run ships the optimizer's average as its inference weights, so the validation number
+    that decides whether an epoch is the best has to be measured on that average: a validation stage
+    whose every step swapped once more would score the raw weights and rank checkpoints by a number
+    belonging to weights nobody saved. The raw weights still travel in the resume data, or the next
+    run would continue from the average instead of from where the optimizer left off.
+
+    Two epochs, because each validation stage has to swap the average in again: a stage that took the
+    first one's swap for its own would score the raw weights from the second epoch on.
+    """
+
+    class Recorder(NullLogger):
+        def publish_checkpoint(self, directory: Path, reference: str) -> None:
+            copytree(directory, tmp_path / "saved", dirs_exist_ok=True)
+
+    keras.backend.clear_session()
+    learner_type = _averaged(tmp_path, "validated")
+    model = _models(tmp_path)[0]
+    learner = learner_type(model)
+    strategy = KerasDistributedStrategy()
+    logger = Recorder()
+    best = KerasBestCriterion(target="val_loss", save=True)
+    KerasTrainer(
+        learner=learner,
+        tracker=KerasTracker.from_criteria(["loss"]),
+        data=SimpleDataProvider(training_dataset=[BATCH] * 3, validation_dataset=[BATCH]),
+        callbacks=[best, KerasTrainingStateSaver(logger=logger, strategy=strategy, bests=[best])],
+    ).fit(epochs=2)
+    keras.backend.clear_session()
+    shipped = _models(tmp_path)[0]
+    resumed = learner_type(shipped)
+    strategy.load_state_dict(resumed.models, {}, None, KerasStateBackend().load(tmp_path / "saved" / "weights.npz"))
+
+    assert best.value == pytest.approx(_squared_error(_values(shipped.trainable_variables)), rel=1e-5)
+    assert best.value != pytest.approx(_squared_error(_values(model.trainable_variables)), rel=1e-5)
+    restore_training_state(
+        resume=str(tmp_path / "saved"),
+        strategy=strategy,
+        models=resumed.models,
+        learner=resumed,
+        start_epoch=1,
+        logger=logger,
+    )
+    assert _moved(_values(model.trainable_variables), _values(shipped.trainable_variables)) == 0.0

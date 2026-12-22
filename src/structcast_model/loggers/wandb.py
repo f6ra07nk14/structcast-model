@@ -74,6 +74,33 @@ class WandbLogger(Logger):
         """Log several metric values at the given step."""
         wandb.log(dict(metrics), step=step)
 
+    def checkpoint_reference(self, name: str) -> str:
+        """Identify the first version of a unique artifact owned by this run."""
+        run = wandb.run
+        if run is None:
+            raise RuntimeError("A checkpoint requires an active W&B run.")
+        return f"wandb://{run.entity}/{run.project}/{run.id}/{name}:v0"
+
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        """Commit all files together as one versioned artifact."""
+        run = wandb.run
+        if run is None:
+            raise RuntimeError("A checkpoint requires an active W&B run.")
+        name = reference.rsplit("/", 1)[1].split(":", maxsplit=1)[0]
+        artifact = wandb.Artifact(name, type="checkpoint", metadata={"run": run.id})
+        artifact.add_dir(str(directory))
+        logged = run.log_artifact(artifact)
+        if not run.offline:
+            logged.wait()
+
+    def download_checkpoint(self, reference: str, directory: Path) -> Path:
+        """Fetch a specific artifact version from its source project."""
+        if not reference.startswith("wandb://"):
+            raise ValueError(f"Expected a wandb:// reference or local path, got {reference!r}.")
+        entity, project, _, version = reference.removeprefix("wandb://").split("/", 3)
+        artifact = wandb.Api().artifact(f"{entity}/{project}/{version}", type="checkpoint")
+        return Path(artifact.download(root=str(directory)))
+
     def log_state_dict(self, states: Mapping[str, Any], name: str) -> None:
         """Save a state dictionary into the run directory, in the backend's format."""
         self.state_backend.save(states, _active_run_dir(), name)

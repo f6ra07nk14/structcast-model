@@ -68,6 +68,29 @@ class MLflowLogger(Logger):
         """Log several metric values at the given step."""
         mlflow.log_metrics(dict(metrics), step=step)
 
+    def checkpoint_reference(self, name: str) -> str:
+        """Identify a unique artifact directory under the current run."""
+        run = mlflow.active_run()
+        if run is None:
+            raise RuntimeError("A checkpoint requires an active MLflow run.")
+        return f"runs:/{run.info.run_id}/{name}"
+
+    def publish_checkpoint(self, directory: Path, reference: str) -> None:
+        """Upload payloads before making the completion manifest visible."""
+        name = reference.rsplit("/", 1)[1]
+        for item in directory.iterdir():
+            if item.is_dir():
+                mlflow.log_artifacts(str(item), artifact_path=f"{name}/{item.name}")
+            elif item.name != "manifest.json":
+                mlflow.log_artifact(str(item), artifact_path=name)
+        mlflow.log_artifact(str(directory / "manifest.json"), artifact_path=name)
+
+    def download_checkpoint(self, reference: str, directory: Path) -> Path:
+        """Fetch the complete run directory once."""
+        if not reference.startswith("runs:/"):
+            raise ValueError(f"Expected a runs:/ reference or local path, got {reference!r}.")
+        return Path(mlflow.artifacts.download_artifacts(artifact_uri=reference, dst_path=str(directory)))
+
     def log_state_dict(self, states: Mapping[str, Any], name: str) -> None:
         """Log a state dictionary as one artifact file, named after the backend's format.
 

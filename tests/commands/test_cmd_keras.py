@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.util import module_from_spec, spec_from_file_location
 import inspect
+import json
 import logging
 from math import isfinite
 import os
@@ -29,7 +30,7 @@ from structcast_model.commands.cmd_keras import app
 from structcast_model.keras.adapters import select_backend_adapter
 from structcast_model.keras.distributed import KerasDistributedStrategy
 from structcast_model.keras.trainer import KerasTrainer
-from structcast_model.loggers.state_backends import KerasStateBackend
+from structcast_model.loggers.state_backends import KerasStateBackend, load_checkpoint
 from structcast_model.utils.base import load_any
 from tests import CFG_DIR, FIXTURES_DIR
 
@@ -129,7 +130,7 @@ def test_create_model_convnextv2(tmp_path: Any, cli_runner: CliRunner) -> None:
 def test_time_dense(cli_runner: CliRunner) -> None:
     """'time' measures inference on a simple keras Dense layer, saying which backend ran it.
 
-    This is the one command that takes no --backend and inherits the ambient one (`docs/adr/0016`),
+    This is the one command that takes no --backend and inherits the ambient one,
     so the number is only attributable if it names the backend that produced it.
     """
     pattern = "[_obj_, {_addr_: keras.layers.Dense}, {_call_: {units: 2}}]"
@@ -318,7 +319,7 @@ def test_create_learner_writes_an_importable_class(tmp_path: Path, cli_runner: C
     assert module.MyLearner.MIXED_PRECISION is False
     assert module.MyLearner.MIXED_PRECISION_TYPE is None
     # The parameter reached the template: the window is the OPTIMIZER pattern's keyword, and the
-    # written learner reads the optimizer's own counter back after each step (`docs/adr/0018`).
+    # written learner reads the optimizer's own counter back after each step.
     text = out.read_text()
     assert "gradient_accumulation_steps=3" in text
     assert "current = int(keras.ops.convert_to_numpy(" in text
@@ -486,7 +487,16 @@ def test_train_end_to_end(tmp_path: Path, cli_runner: CliRunner, patterns: tuple
     assert [metric.step for metric in history] == [1, 2]
     assert history[1].value < history[0].value
     artifacts = {artifact.path for artifact in MlflowClient().list_artifacts(run.info.run_id)}
-    assert {"training_state.npz", "best_val_loss.npz", "arguments.yaml"} <= artifacts
+    assert "arguments.yaml" in artifacts
+    assert len([name for name in artifacts if name.startswith("checkpoint-")]) == 2
+    latest = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"),
+        key=lambda path: load_checkpoint(path, orbax=False)["meta"]["epoch"],
+    )
+    destination = tmp_path / "export.npz"
+    exported = cli_runner.invoke(app, ["export", str(latest), str(destination)])
+    assert exported.exit_code == 0, exported.exception
+    assert list(KerasStateBackend().load(destination)) == ["model"]
     assert run.data.params["keras_backend"] == BACKEND
 
 
@@ -663,8 +673,8 @@ def test_train_records_the_backend_that_wrote_the_state(
     """
     _train(cli_runner, patterns, tmp_path, experiment="keras-state", epochs=1)
 
-    (saved,) = (tmp_path / "mlruns").rglob("training_state.npz")
-    state = KerasStateBackend().load(saved)
+    (saved,) = (tmp_path / "mlruns").rglob("checkpoint-*")
+    state = load_checkpoint(saved, orbax=False)
     meta = state["meta"]
     assert {key: meta[key] for key in ("epoch", "step", "update", "backend", "seed")} == {
         "epoch": 1,
@@ -748,7 +758,7 @@ def test_train_sets_the_global_mixed_precision_policy_before_it_builds_the_model
 ) -> None:
     """A learner declaring MIXED_PRECISION trains under the policy it names.
 
-    The generated learner deliberately does not set it (`docs/adr/0016`): it receives models that
+    The generated learner deliberately does not set it: it receives models that
     are already built, and a policy set then would apply to nothing while looking like it had. So
     the models' own dtype policy -- not the global one, which any later call could have set -- is
     what proves the CLI set it at the only moment that works.
@@ -970,7 +980,7 @@ def test_train_leaves_the_run_and_the_display_to_the_main_rank(
     checkpoint next to the first rank's, which is what a multi-rank run on real hardware showed; a
     worker that kept the display would print a second progress bar over it. The saver and the
     best-criterion monitors stay on every rank, as they do in `scm torch train`: they read the state
-    through the strategy, and their writes land in the null logger. See `docs/adr/0005`.
+    through the strategy, and their writes land in the null logger.
     """
     CALLBACKS.clear()
 
@@ -988,7 +998,7 @@ def test_train_leaves_the_run_and_the_display_to_the_main_rank(
         ],
     )
 
-    assert CALLBACKS == ["NullLogger", "KerasTrainingStateSaver", "KerasBestCriterion", "KerasBestCriterion"]
+    assert CALLBACKS == ["NullLogger", "KerasBestCriterion", "KerasBestCriterion", "KerasTrainingStateSaver"]
     assert mlflow.get_experiment_by_name("keras-worker") is None
     assert "Registered callbacks:" not in result.output
     assert "Training dataset size:" not in result.output
@@ -1085,7 +1095,10 @@ def test_train_resumes_from_a_saved_training_state(
 ) -> None:
     """--resume continues at the epoch after the saved one, with the state the first run left."""
     _train(cli_runner, patterns, tmp_path, experiment="keras-resume", epochs=2)
-    (state,) = (tmp_path / "mlruns").rglob("training_state.npz")
+    state = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"),
+        key=lambda path: load_checkpoint(path, orbax=False)["meta"]["epoch"],
+    )
 
     with caplog.at_level(logging.INFO, logger="structcast_model.keras.trainer"):
         _train(
@@ -1105,16 +1118,43 @@ def test_train_resumes_from_a_saved_training_state(
     assert history[0].value < first.data.metrics["loss"]
 
 
+def test_train_resumes_the_best_records_the_saved_state_carries(
+    tmp_path: Path, cli_runner: CliRunner, patterns: tuple[str, str]
+) -> None:
+    """A resumed run measures improvement against the best the earlier run reached, not from scratch.
+
+    Starting over from infinity would announce the first resumed epoch as the best even when an
+    earlier one was better, and repoint the saved best's reference at the worse weights. The saved
+    record is lowered to a value no epoch reaches, so the record the resumed run publishes shows
+    whether the run kept it.
+    """
+    _train(cli_runner, patterns, tmp_path, experiment="keras-bests", epochs=1)
+    (saved,) = (tmp_path / "mlruns").rglob("checkpoint-*")
+    manifest = json.loads((saved / "manifest.json").read_text())
+    (record,) = [record for record in manifest["bests"] if record["target"] == "val_loss"]
+    record["value"] = 0.0
+    (saved / "manifest.json").write_text(json.dumps(manifest))
+
+    _train(cli_runner, patterns, tmp_path, experiment="keras-bests", epochs=2, extra=["--resume", str(saved)])
+
+    resumed = max(
+        (tmp_path / "mlruns").rglob("checkpoint-*"),
+        key=lambda path: load_checkpoint(path, orbax=False)["meta"]["epoch"],
+    )
+    bests = json.loads((resumed / "manifest.json").read_text())["bests"]
+    assert [best for best in bests if best["target"] == "val_loss"] == [record]
+
+
 def test_train_refuses_a_state_written_on_another_keras_backend(
     tmp_path: Path, cli_runner: CliRunner, patterns: tuple[str, str]
 ) -> None:
     """A resume across backends is refused by the command, not only by the loader in isolation."""
     _train(cli_runner, patterns, tmp_path, experiment="keras-foreign", epochs=1)
-    (saved,) = (tmp_path / "mlruns").rglob("training_state.npz")
+    (saved,) = (tmp_path / "mlruns").rglob("checkpoint-*")
     backend = KerasStateBackend()
-    state = backend.load(saved)
+    state = backend.load(saved / "resume.npz")
     state["meta"]["backend"] = "jax" if BACKEND != "jax" else "torch"
-    backend.save(state, tmp_path, "foreign")
+    backend.save(state, saved, "resume")
 
     error = _train_error(
         cli_runner,
@@ -1129,7 +1169,7 @@ def test_train_refuses_a_state_written_on_another_keras_backend(
             "--training-dataset",
             DATASET,
             "--resume",
-            str(tmp_path / "foreign.npz"),
+            str(saved),
         ],
     )
 

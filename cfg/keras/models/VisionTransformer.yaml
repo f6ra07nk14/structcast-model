@@ -17,10 +17,7 @@ PARAMETERS:
   DEFAULT:
     size: base
   SHARED:
-    # As in "SmallLanguageModel.yaml" these are shared instead of default parameters: the flows below
-    # select a size group with "_jinja_group_", and a group sees its own parameters merged with the
-    # shared ones, never the default ones. Overriding them on the command line therefore means
-    # overriding them on the selected size group, e.g. -p "base: {num_classes: 10}".
+    # Override shared values across sizes with -p "SHARED: {num_classes: 10}".
     patch_size: 16
     image_size: 224
     image_channels: 3
@@ -33,10 +30,7 @@ PARAMETERS:
     # Activation checkpointing on every transformer block, off by default so nothing changes for a
     # run that does not ask for it. Turn it on with -p "SHARED: {gradient_checkpointing: true}",
     # which buys the block's activation memory with a second forward pass over it (REFERENCE.md,
-    # "GRADIENT_CHECKPOINTING"). Pair it with -p "base: {drop_path_rate: 0.0}", on the selected size
-    # group and not on SHARED: the ramp below is read inside a "_jinja_group_" scope, which a
-    # "SHARED:" override alone does not reach -- it leaves the rate at 0.1, silently. Without the
-    # pairing the build is refused: "keras.remat" re-draws "SeedGenerator"
+    # "GRADIENT_CHECKPOINTING"). Also set SHARED.drop_path_rate to 0.0 because "keras.remat" re-draws "SeedGenerator"
     # state on the recomputation, and the "DropPath" sublayer of a block is a "keras.layers.Dropout".
     # At rate 0 that Dropout returns its input untouched and draws nothing, so the second pass
     # matches and the build goes through.

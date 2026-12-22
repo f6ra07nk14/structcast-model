@@ -36,7 +36,10 @@ CYCLE_GAN_MODELS = ("G_AB", "G_BA", "D_A", "D_B")
 CYCLE_GAN_CRITERIA = ["loss_D_A", "loss_D_B", "loss_G", "loss_GAN", "loss_cycle", "loss_identity"]
 """The criteria both CycleGAN steps report, sorted."""
 
-VIT_PARAMETERS = {"base": {"dim": 16, "heads": 2, "depth": 2, "image_size": 16, "patch_size": 8, "num_classes": 5}}
+VIT_PARAMETERS = {
+    "base": {"dim": 16, "heads": 2, "depth": 2},
+    "SHARED": {"image_size": 16, "patch_size": 8, "num_classes": 5},
+}
 """A four-patch, two-block Vision Transformer: the smallest one that still has a patch order."""
 
 CONVNEXT_PARAMETERS: dict[str, Any] = {
@@ -250,7 +253,7 @@ def test_cycle_gan_learner_reports_the_same_criteria_without_training(cycle_gan:
 def small_language_model(tmp_path_factory: pytest.TempPathFactory) -> tuple[Any, Any]:
     """Generate the language model at two blocks of sixteen features, with its learner."""
     directory = tmp_path_factory.mktemp("generated")
-    parameters = {"tiny": {"dim": 16, "heads": 2, "depth": 2, "vocab_size": 11}}
+    parameters = {"tiny": {"dim": 16, "heads": 2, "depth": 2}, "SHARED": {"vocab_size": 11}}
     return _model_type(directory, "SmallLanguageModel", parameters), _learner_type(directory, "SmallLanguageModel")
 
 
@@ -313,8 +316,8 @@ def test_small_language_model_learner_lowers_the_loss_it_reports(small_language_
     assert _moved(before, learner.models["model"])
 
 
-def test_small_language_model_narrows_every_layer_from_the_one_size_group_override(tmp_path: Path) -> None:
-    """`-p "tiny: {dtype: bfloat16}"` is what lets this row run at its torch twin's precision.
+def test_small_language_model_narrows_every_layer_from_the_shared_override(tmp_path: Path) -> None:
+    """`-p "SHARED: {dtype: bfloat16}"` is what lets this row run at its torch twin's precision.
 
     `cfg/torch/learners/SmallLanguageModel.yaml` trains under `MIXED_PRECISION_TYPE: bfloat16`, and
     Flax carries precision on the model rather than the learner, so without this knob there is no
@@ -327,7 +330,7 @@ def test_small_language_model_narrows_every_layer_from_the_one_size_group_overri
     the final norm and the head, then two norms, two projections and the attention's two projections
     in each of the two blocks.
     """
-    parameters = {"tiny": {"dim": 16, "heads": 2, "depth": 2, "vocab_size": 11, "dtype": "bfloat16"}}
+    parameters = {"tiny": {"dim": 16, "heads": 2, "depth": 2}, "SHARED": {"vocab_size": 11, "dtype": "bfloat16"}}
     model = _model_type(tmp_path, "SmallLanguageModel", parameters)(rngs=nnx.Rngs(0))
     layers = [node for _, node in nnx.iter_graph(model) if isinstance(node, (nnx.Embed, nnx.LayerNorm, nnx.Linear))]
 
@@ -515,7 +518,7 @@ def test_image_classifier_learner_applies_only_on_the_accumulated_step(
 
 SHOWCASE_PARAMETERS: dict[str, dict[str, Any]] = {
     "base": VIT_PARAMETERS["base"],
-    "SHARED": {"drop_path_rate": 0.0},
+    "SHARED": {**VIT_PARAMETERS["SHARED"], "drop_path_rate": 0.0},
 }
 """The showcase Vision Transformer, with the stochastic depth of the recipe switched off.
 
@@ -578,15 +581,9 @@ def test_the_showcase_pair_runs_every_feature_this_backend_has_in_one_step(
 
 
 def test_the_showcase_average_can_be_left_out_by_parameter(vision_transformer: Any, tmp_path: Path) -> None:
-    """The `ema` parameter exists for the torch twin, whose FSDP2 runs refuse an average outright.
-
-    Nothing on this backend refuses one, but the three templates are read side by side and a knob
-    spelled differently on each is a knob nobody trusts. What it has to do here is drop the field and
-    the shadow it emits, and leave the inference flow validating over `model` -- a flow still naming
-    `ema_model` would fail on a name the learner no longer defines.
-    """
+    """Disabling EMA should preserve accumulation and validate the live model."""
     paths = {}
-    for name, parameters in (("averaged", {}), ("plain", {"SHARED": {"ema": False}})):
+    for name, parameters in (("averaged", {}), ("plain", {"DEFAULT": {"ema": False}})):
         paths[name] = tmp_path / f"{name}.py"
         FlaxLearnerBuilder.from_path(LEARNERS / "ImageClassifierShowcase.yaml")(parameters=parameters)(paths[name])
     learner = _load(paths["plain"], "plain").Learner(vision_transformer(rngs=nnx.Rngs(0)))
@@ -601,7 +598,7 @@ def test_the_showcase_window_can_be_taken_off_by_parameter(vision_transformer: A
     """Every knob on this template is one a run turns off, and accumulation had no off switch.
 
     Off means no `optax.MultiSteps` at all, the way the base learner spells it -- a window is a
-    mechanism, and ADR-0017 keeps the mechanism out of the chain when it is not asked for. Rendering
+    mechanism, and the builder keeps the mechanism out of the chain when it is not asked for. Rendering
     the parameter unguarded instead spells `None` into the YAML as a *string*, which `optax` takes
     for a schedule callable and only rejects at the first update, long after the file was written
     and imported. So the window set is asserted as an integer, not merely as present: a run whose
@@ -639,7 +636,7 @@ def test_the_showcase_window_can_be_taken_off_by_parameter(vision_transformer: A
 
 GELU_MODELS: dict[str, dict[str, Any]] = {
     "ConvNeXtV2": CONVNEXT_PARAMETERS,
-    "SmallLanguageModel": {"tiny": {"dim": 16, "heads": 2, "depth": 1, "vocab_size": 11}},
+    "SmallLanguageModel": {"tiny": {"dim": 16, "heads": 2, "depth": 1}, "SHARED": {"vocab_size": 11}},
     "VisionTransformer": VIT_PARAMETERS,
 }
 """Every shipped model template whose MLP activates through `flax.nnx.gelu`, shrunk to build fast."""
@@ -766,8 +763,10 @@ def test_vision_transformer_emits_the_same_module_until_a_dtype_is_asked_for(tmp
     independent.
     """
     absent = _vit_script(VIT_PARAMETERS, tmp_path / "absent")
-    explicit_none = _vit_script({**VIT_PARAMETERS, "SHARED": {"dtype": None}}, tmp_path / "none")
-    remat: dict[str, Any] = {**VIT_PARAMETERS, "SHARED": {"gradient_checkpointing": True}}
+    explicit_none = _vit_script(
+        {**VIT_PARAMETERS, "SHARED": {**VIT_PARAMETERS["SHARED"], "dtype": None}}, tmp_path / "none"
+    )
+    remat: dict[str, Any] = {**VIT_PARAMETERS, "SHARED": {**VIT_PARAMETERS["SHARED"], "gradient_checkpointing": True}}
     checkpointed = _vit_script(remat, tmp_path / "remat")
     checkpointed_none = _vit_script({**remat, "SHARED": {**remat["SHARED"], "dtype": None}}, tmp_path / "remat-none")
 
@@ -787,7 +786,7 @@ def test_vision_transformer_emits_the_same_module_until_a_dtype_is_asked_for(tmp
 
 
 def test_vision_transformer_computes_in_bfloat16_over_float32_weights(tmp_path: Path) -> None:
-    """`-p "base: {dtype: bfloat16}"` is the flax-native counterpart of torch bf16 autocast.
+    """`-p "SHARED: {dtype: bfloat16}"` is the flax-native counterpart of torch bf16 autocast.
 
     Mixed, not pure: only `dtype` is threaded, so `param_dtype` stays float32 and the weights -- and
     with them the gradients and the optax moments -- keep an fp32 master copy while the matmuls and
@@ -796,7 +795,7 @@ def test_vision_transformer_computes_in_bfloat16_over_float32_weights(tmp_path: 
     nowhere. Both halves are therefore asserted, and on every parameterized layer type the template
     builds, since a keyword threaded onto four of five is the failure that looks like it worked.
     """
-    parameters = {"base": {**VIT_PARAMETERS["base"], "dtype": "bfloat16"}}
+    parameters = {**VIT_PARAMETERS, "SHARED": {**VIT_PARAMETERS["SHARED"], "dtype": "bfloat16"}}
     script = _vit_script(parameters, tmp_path / "bf16")
     model = _model_type(tmp_path, "VisionTransformer", parameters)(rngs=nnx.Rngs(0))
 
@@ -805,21 +804,7 @@ def test_vision_transformer_computes_in_bfloat16_over_float32_weights(tmp_path: 
         assert all("dtype='bfloat16'" in line for line in script.splitlines() if f"= {layer}(" in line)
     assert {str(leaf.dtype) for leaf in jax.tree.leaves(nnx.state(model, nnx.Param))} == {"float32"}
     assert model(jnp.zeros((2, 16, 16, 3)))["cls"].dtype == jnp.bfloat16
-    # Why the template names the size group rather than "SHARED": the root flow renders in that
-    # group's scope, and a command-line "SHARED" is merged onto the default group alone. Threaded
-    # down to each section as a parameter, that near miss is a no-op; read from the shared scope it
-    # used to leave the patch embedding, the two tables, the final norm and the head at float32
-    # while the blocks narrowed -- a half-precision model that trains, reports nothing wrong and is
-    # not the one that was asked for. The shared form still has to work alongside the group one,
-    # because that is the incantation the template used to document. Both are rendered at the
-    # shipped size on purpose: naming a size group for anything at all is what pulls the shared half
-    # into it, so a shrunk render would hide the trap.
-    assert _vit_script({"SHARED": {"dtype": "bfloat16"}}, tmp_path / "shared-only") == _vit_script(
-        {}, tmp_path / "no-knob"
-    )
-    assert _vit_script({"base": {"dtype": "bfloat16"}}, tmp_path / "group") == _vit_script(
-        {"SHARED": {"dtype": "bfloat16"}, "base": {"dtype": "bfloat16"}}, tmp_path / "group-and-shared"
-    )
+    assert _vit_script({"base": {"dtype": "bfloat16"}}, tmp_path / "group") == _vit_script({}, tmp_path / "no-knob")
 
 
 def _conv_next_script(parameters: dict[str, Any], directory: Path) -> str:
@@ -847,8 +832,8 @@ def _typed_layers(script: str) -> list[tuple[str, bool]]:
     ]
 
 
-def test_conv_next_v2_narrows_every_layer_from_the_one_size_group_override(tmp_path: Path) -> None:
-    """`-p "atto: {dtype: bfloat16}"` is the whole incantation, and it has to reach every layer.
+def test_conv_next_v2_narrows_every_layer_from_the_shared_override(tmp_path: Path) -> None:
+    """`-p "SHARED: {dtype: bfloat16}"` is the whole incantation, and it has to reach every layer.
 
     Mixed, not pure: only `dtype` is threaded, so `param_dtype` stays float32 and the weights -- and
     with them the gradients and the optax moments -- keep an fp32 master copy while the convolutions,
@@ -859,7 +844,7 @@ def test_conv_next_v2_narrows_every_layer_from_the_one_size_group_override(tmp_p
     So every constructed layer is read back, not a sample of them, and the two renders are compared
     site for site so that a `dtype` bought by dropping a layer would not pass either.
     """
-    typed = {**CONVNEXT_PARAMETERS, "atto": {**CONVNEXT_PARAMETERS["atto"], "dtype": "bfloat16"}}
+    typed = {**CONVNEXT_PARAMETERS, "SHARED": {**CONVNEXT_PARAMETERS["SHARED"], "dtype": "bfloat16"}}
     narrowed = _typed_layers(_conv_next_script(typed, tmp_path / "bf16"))
     absent = _typed_layers(_conv_next_script(CONVNEXT_PARAMETERS, tmp_path / "fp32"))
 
@@ -874,19 +859,10 @@ def test_conv_next_v2_narrows_every_layer_from_the_one_size_group_override(tmp_p
     assert model(jnp.zeros((2, 32, 32, 3)))["cls"].dtype == jnp.bfloat16
 
 
-def test_conv_next_v2_leaves_the_module_untouched_for_a_shared_only_override(tmp_path: Path) -> None:
-    """The knob is all-or-nothing on purpose: a size group owns it, so "SHARED" must not half apply.
-
-    A command-line "SHARED" is merged onto the default group alone, so on its own it never reaches
-    the size group the flows select. The template therefore hands the group's value down to each
-    section as a parameter rather than reading a shared one, which turns that near miss into a
-    no-op: byte equality with the knob absent is what says the module a run trains is never left
-    partly narrowed. Rendered at the shipped size, because naming a size group for anything at all
-    is what pulls the shared half into it.
-    """
-    assert _conv_next_script({"SHARED": {"dtype": "bfloat16"}}, tmp_path / "shared") == _conv_next_script(
-        {}, tmp_path / "absent"
-    )
+def test_conv_next_v2_shared_dtype_reaches_the_whole_model(tmp_path: Path) -> None:
+    """The shared dtype must apply to every parameterized layer."""
+    script = _conv_next_script({"SHARED": {"dtype": "bfloat16"}}, tmp_path / "shared")
+    assert all(typed for _, typed in _typed_layers(script))
 
 
 def test_conv_next_v2_drops_whole_samples_when_stochastic_depth_is_on(tmp_path: Path) -> None:
@@ -902,7 +878,7 @@ def test_conv_next_v2_drops_whole_samples_when_stochastic_depth_is_on(tmp_path: 
     image repeated across the batch can only come back as the eight outcomes those masks spell out,
     where an element-wise mask would give all sixty-four rows a value of their own.
     """
-    parameters = {**CONVNEXT_PARAMETERS, "atto": {**CONVNEXT_PARAMETERS["atto"], "drop_path_rate": 0.9}}
+    parameters = {**CONVNEXT_PARAMETERS, "SHARED": {**CONVNEXT_PARAMETERS["SHARED"], "drop_path_rate": 0.9}}
     model = _model_type(tmp_path, "ConvNeXtV2", parameters)(rngs=nnx.Rngs(0))
     image = jnp.broadcast_to(jax.random.normal(jax.random.key(0), (1, 16, 16, 3)), (64, 16, 16, 3))
 

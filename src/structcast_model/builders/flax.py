@@ -25,7 +25,6 @@ from structcast_model.builders.utils import (
     resolve_getter,
     resolve_object,
     statement_names,
-    stored_names,
 )
 from structcast_model.utils.base import unique
 
@@ -268,11 +267,6 @@ def inject_learning_rate(optimizer: ObjectPattern) -> tuple[ObjectPattern, bool]
     return ObjectPattern.model_validate(rewritten), True
 
 
-def _stores(unit: tuple[str, str, str | None] | OptimizerSegment) -> list[str]:
-    """Return the names one flow unit assigns, nothing for the optimizer segment separating two."""
-    return [] if isinstance(unit, OptimizerSegment) else stored_names(unit[1])
-
-
 def _owned(trainable_layers: list[str]) -> str:
     """Return the expression naming the modules one optimizer owns.
 
@@ -309,7 +303,7 @@ class FlaxUserDefinedLearner(UserDefinedLearner[LearnerBehavior]):
     EMA: dict[str, bool | dict[str, Any]] = Field(default_factory=dict)
     """The models an exponential moving average shadows, keyed by the model name.
 
-    `true` takes the defaults; a mapping carries the keyword arguments of `flax.nnx.EMA`, each value
+    `false` disables the shadow and `true` takes the defaults. A mapping configures `flax.nnx.EMA`, each value
     resolved like any other DSL value. The average is emitted as the learner attribute `ema_<model>`
     -- the `apply_to` view, so it is callable -- updated once per Update and runnable from
     `INFERENCE_FLOW` under that name.
@@ -459,24 +453,24 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
         for units, segment in self._segments:
             owned = segment.trainable_layers
             body = [self._get_regular_step(i, o, L) for i, o, L in units]
-            read = unique([name for line in body for name in sorted(statement_names(line)[0])])
+            analysis = [statement_names(line) for line in body]
+            read = unique([name for loads, _ in analysis for name in loads])
             models = [*owned, *[name for name in read if name in self.models and name not in owned]]
-            stores = unique([name for _, output, _ in units for name in stored_names(output)])
+            stores = unique([name for _, output, _ in units for name in self.stored_names(output)])
             passed: list[str] = []
             bound = set(models)
             deferred = set(stores) - bound
-            for line in body:
-                loads, stored = statement_names(line)
-                fresh = sorted((loads & available) - bound)
+            for loads, stored in analysis:
+                fresh = [name for name in loads if name in available and name not in bound]
                 passed += fresh
                 bound |= set(fresh)
-                if shadowed := sorted(loads & (deferred - bound)):
+                if shadowed := [name for name in loads if name in deferred and name not in bound]:
                     raise SpecError(
                         f'Optimizer "{segment.optimizer}" reads "{shadowed[0]}" before its own FLOW stores it. '
                         "A Flax segment is one function, so a name it stores is local to the whole "
                         "segment: compute the value before it is read, or give one of the two another name."
                     )
-                bound |= stored
+                bound.update(stored)
             bodies.append((models, passed, body, stores))
             available |= set(stores)
         return bodies
@@ -570,16 +564,16 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
         """
         lines = [self._get_regular_step(i, o, L) for i, o, L in self.inference_flow]
         parameters = {*self.models, *[f"ema_{name}" for name in self._inference_shadows], *self.inputs, "kwargs"}
-        deferred = {name for _, output, _ in self.inference_flow for name in stored_names(output)} - parameters
+        deferred = {name for _, output, _ in self.inference_flow for name in self.stored_names(output)} - parameters
         for line in lines:
             loads, stored = statement_names(line)
-            if shadowed := sorted(loads & deferred):
+            if shadowed := [name for name in loads if name in deferred]:
                 raise SpecError(
                     f'INFERENCE_FLOW reads "{shadowed[0]}" before it stores it. The Flax inference step is one '
                     "function, so a name its flow stores is local to the whole step: compute the value before it "
                     "is read, or give one of the two another name."
                 )
-            deferred -= stored
+            deferred.difference_update(stored)
         return [*lines, f"return {self._forward_outputs}"]
 
     def _reject_reserved_names(self) -> None:
@@ -603,7 +597,7 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
         for unit in self.flow:
             if isinstance(unit, OptimizerSegment):
                 continue
-            if shared := sorted(statement_names(self._get_regular_step(*unit))[0] & set(shadows)):
+            if shared := [name for name in statement_names(self._get_regular_step(*unit))[0] if name in shadows]:
                 raise SpecError(
                     f'The training FLOW reads "{shared[0]}", the exponential moving average of a model: the '
                     "average is a copy the optimizers never touch, and differentiating it trains nothing. "
@@ -634,7 +628,15 @@ class FlaxLearnerIntermediate(LearnerIntermediate[FlaxOptimizerSegment]):
                     "batch entries no input declares (**kwargs), and keeps its models and optimizers under "
                     "attributes of its own and its flow layers under names the steps read. Rename it."
                 )
-        stored = unique([n for flow in (self.flow, self.inference_flow) for u in flow for n in _stores(u)])
+        stored = unique(
+            [
+                n
+                for flow in (self.flow, self.inference_flow)
+                for u in flow
+                if not isinstance(u, OptimizerSegment)
+                for n in self.stored_names(u[1])
+            ]
+        )
         for name in [*stored, *self.outputs]:
             if name in {*state, *shadows, *self._step_locals, *self.layers, "kwargs"}:
                 raise SpecError(
@@ -877,6 +879,8 @@ class FlaxLearnerBuilder(BaseLearnerBuilder[FlaxLearnerIntermediate]):
                     f'EMA names "{model}", which is not a model of the learner: an EMA key names a model the '
                     f"learner trains, which are {module.TRAINABLE_LAYERS}."
                 )
+            if config is False:
+                continue
             if (name := f"ema_{model}") in others or name in module.INPUTS or name in module.OUTPUTS:
                 raise SpecError(
                     f'The EMA of "{model}" is emitted as "{name}", which the learner already uses for a model, '
@@ -889,7 +893,7 @@ class FlaxLearnerBuilder(BaseLearnerBuilder[FlaxLearnerIntermediate]):
 
     def _intermediate_fields(self, module: FlaxUserDefinedLearner) -> dict[str, list[str]]:
         """Get the framework-specific fields of the built learner intermediate."""
-        return {"ema": list(module.EMA)}
+        return {"ema": [name for name, config in module.EMA.items() if config is not False]}
 
     def _get_optimizer(
         self,

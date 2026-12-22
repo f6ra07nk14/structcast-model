@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Close every tab (and its panes) in the current Herdr workspace except the
+# caller's own tab: closing it would kill this script.
+# Usage: clean_herdr
+set -euo pipefail
+while IFS=$'\t' read -r tab_id label; do
+  if [[ $tab_id == "${HERDR_TAB_ID:-}" ]]; then
+    echo "Keeping own tab '$label' ($tab_id)"
+    continue
+  fi
+  echo "Closing tab '$label' ($tab_id)"
+  herdr tab close "$tab_id" >/dev/null
+done < <(herdr tab list --workspace "${HERDR_WORKSPACE_ID:-}" \
+           | jq -r '.result.tabs[] | "\(.tab_id)\t\(.label)"')
