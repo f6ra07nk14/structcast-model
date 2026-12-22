@@ -6488,7 +6488,7 @@ wheels = [
 
 [[package]]
 name = "structcast-model"
-version = "6.2.1"
+version = "7.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "jinja2" },

@@ -1,3 +1,86 @@
+## [7.0.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.2.1...v7.0.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **builders:** structcast_model.builders.utils.statement_names returns lists,
+not sets; wrap the result in set() where set operations are needed. A generated
+Torch learner's flow parameters and returns follow the order names first appear
+(they depended on PYTHONHASHSEED), and a generated Flax learner's segment
+parameters follow it instead of alphabetical order per statement, so a
+regenerated learner can differ in parameter order alone.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PxGiPUjwWQppD5nT2J4SDs
+* the extras now require torch>=2.5.0, torchvision>=0.20.0,
+flax>=0.12.8, jax>=0.10.0 and orbax-checkpoint>=0.11.30. Upgrade older installs.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PxGiPUjwWQppD5nT2J4SDs
+* training states are checkpoint directories published through
+the logger. The v6.x single files (training_state.pt, the Flax
+training_state.tar.gz, the Keras training_state.npz), the best_<criterion> model
+artifacts and the wandb run-file references are no longer read by --resume; a
+single file raises "Expected a checkpoint directory".
+* the --strategy factory is called with seed, resume, compile_kw
+and initializers besides device and local_rank.
+* Logger gains checkpoint_reference, publish_checkpoint and
+download_checkpoint; the Torch DistributedStrategy gains primary, barrier,
+compile_kw, initialization_device and prepare, state_dict takes sharded and
+load_state_dict takes shared and sharded.
+* from_criteria(higher, lower, save, logger) no longer takes a
+strategy on the Torch, Flax and Keras best criteria; the monitors record the
+best value, step and checkpoint reference and the training-state saver writes
+the checkpoint.
+* structcast>=3.0.0 rejects a key declared in both DEFAULT and
+SHARED, and a SHARED value takes precedence over a named group's.
+* distributed training covers one node; the multi-node
+instructions are removed.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PxGiPUjwWQppD5nT2J4SDs
+
+### 👷 Build
+
+* raise the torch, torchvision, flax, jax and orbax-checkpoint floors ([0a3e76a](https://github.com/f6ra07nk14/structcast-model/commit/0a3e76a05551c0f15f8763936dd654d8e94dff8a))
+
+
+### 📦 Other
+
+* Refactor project files and update skills-lock.json ([cac6db7](https://github.com/f6ra07nk14/structcast-model/commit/cac6db7c48af965089a6762f566e761e0521312a))
+
+
+### 📔 Docs
+
+* correct the Flax restore dtype rule and the precision override commands ([25229f8](https://github.com/f6ra07nk14/structcast-model/commit/25229f89e4cadf606564b7d84414146c91c385ba))
+* define learner preparation and shared single-node checkpoints ([bf7bd00](https://github.com/f6ra07nk14/structcast-model/commit/bf7bd00a789d7c0dea15c9b016455cb276feef12))
+* document the v7 migration, dependency floors and checkpoint behaviour ([f8474b0](https://github.com/f6ra07nk14/structcast-model/commit/f8474b02bf1e11f322ecbef0c5a32fb0fc28c496))
+
+
+### 💎 Features
+
+* prepare sharded EMA learners and share single-node checkpoints across metrics ([b3fbed7](https://github.com/f6ra07nk14/structcast-model/commit/b3fbed796e46c75a200bb577b4c974c321755a1e))
+
+
+### 🔧 Fixes
+
+* **flax:** resume a checkpoint whose models the learner no longer declares ([63e8db6](https://github.com/f6ra07nk14/structcast-model/commit/63e8db667e8fcf3dce71060707e9124f30ae9d58))
+* **keras:** compare a restored state with the dtype the backend stores ([7fa5b2d](https://github.com/f6ra07nk14/structcast-model/commit/7fa5b2da8a13e14f32556bb619d0a8a07d2d82cc))
+* preserve pending gradients and validate checkpoint formats on resume ([80a9d6d](https://github.com/f6ra07nk14/structcast-model/commit/80a9d6d34d3bdae696a1bb4bdeed0e57686b7bfa))
+* **torch:** keep tied weights and average gathered models under sharded strategies ([1a5bffb](https://github.com/f6ra07nk14/structcast-model/commit/1a5bffbc80fed1baae62ed12a9c2b374f7be5351))
+* **torch:** restart gradient accumulation on resume while retaining global counters ([a60849c](https://github.com/f6ra07nk14/structcast-model/commit/a60849c03f569d7c18376cd53c65fc4cbdc032b3))
+
+
+### 🔨 Refactor
+
+* **builders:** return statement names in order of appearance ([b234cea](https://github.com/f6ra07nk14/structcast-model/commit/b234cea6f3bb57d5b7433a9db2db737e0950705f))
+* separate checkpoint lifecycle from Torch serialization and coordination ([2f55178](https://github.com/f6ra07nk14/structcast-model/commit/2f55178cb95ba0598945163b7fdf12a75f064de5))
+
+
+### 🚨 Tests
+
+* guard the checkpoint lifecycle, resume paths and generated-flow order ([e321253](https://github.com/f6ra07nk14/structcast-model/commit/e3212533eaf81dca2a3561bfe9c2deba4d9b724f))
+
 ## [6.2.1](https://github.com/f6ra07nk14/structcast-model/compare/v6.2.0...v6.2.1) (2026-12-14)
 
 
