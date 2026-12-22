@@ -682,6 +682,143 @@ def test_sharded_averages_follow_native_buffer_policy_after_inference(tmp_path: 
     assert _spawn(_sharded_averages_worker, tmp_path) == [{"updates": 3}] * WORLD_SIZE
 
 
+def _fill(module: torch.nn.Module) -> bool:
+    """Initialize deterministically: random draws on a CPU model axis are refused."""
+    for tensor in (*module.parameters(recurse=False), *module.buffers(recurse=False)):
+        torch.nn.init.constant_(tensor, 0.25)
+    return True
+
+
+def _prepared(strategy: Any, build: Callable[[], torch.nn.Module]) -> tuple[Any, AveragedModel, Any]:
+    """Build a model and its average where *strategy* wants them, as the command does, and prepare both."""
+    strategy.initializers = {"model": _fill}
+    with torch.device(strategy.initialization_device):
+        module = build()
+        # Prepare initializes an eager model on rank 0 alone, but the dense reference runs on every rank.
+        for layer in module.modules():
+            _fill(layer)
+        average = AveragedModel(module, multi_avg_fn=get_ema_multi_avg_fn(0.5)).requires_grad_(False)
+    model = strategy.prepare({"model": module}, {"model": average})["model"]
+    return model, average, torch.optim.SGD(model.parameters(), lr=0.1)
+
+
+def _assert_same_state(sharded: torch.nn.Module, dense: torch.nn.Module) -> None:
+    """Compare every parameter and buffer name, shared ones included; collective."""
+    expected = dense.state_dict()
+    actual = {name: _full(tensor) for name, tensor in sharded.state_dict().items()}
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-6)
+
+
+class _TiedModel(_MLPModel):
+    """An output layer sharing the embedding's weight and buffer, around the parallelized pair."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.embedding = torch.nn.Linear(4, 4, bias=False)
+        self.head = torch.nn.Linear(4, 4, bias=False)
+        self.head.weight = self.embedding.weight
+        self.embedding.register_buffer("scale", torch.ones(1))
+        self.head.register_buffer("scale", self.embedding.get_buffer("scale"))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Write the shared buffer through one owner and read it through the other."""
+        self.embedding.get_buffer("scale").add_(0.5)
+        return self.head(super().forward(self.embedding(x))) * self.head.get_buffer("scale")
+
+
+def _tied_state_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Train a tied model materialized from meta beside a dense one, under every sharded strategy."""
+    _init(rank, world_size, init_file)
+    try:
+        for strategy in (
+            TensorParallelStrategy(device="cpu", parallel_modules=_PLAN),
+            FullyShardedDataParallelStrategy(device="cpu"),
+            FullyShardedTensorParallelStrategy(device="cpu", tensor_parallel_size=2, parallel_modules=_PLAN),
+        ):
+            runs = [_prepared(s, _TiedModel) for s in (strategy, SingleDeviceStrategy(device="cpu"))]
+            for _ in range(2):
+                for model, average, optimizer in runs:
+                    ((model(_TP_INPUT) - _TP_TARGET) ** 2).mean().backward()
+                    optimizer.step()
+                    optimizer.zero_grad()
+                    average.update_parameters(model)
+            (model, average, _), (dense, dense_average, _) = runs
+            for module in (model, average.module):
+                assert module.get_parameter("head.weight") is module.get_parameter("embedding.weight")
+                assert module.get_buffer("head.scale") is module.get_buffer("embedding.scale")
+            _assert_same_state(model, dense)
+            _assert_same_state(average, dense_average)
+        _report(result_dir, rank, {"complete": True})
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_state_tied_inside_a_model_stays_tied_when_materialized_from_meta(tmp_path: pathlib.Path) -> None:
+    """A tie is the architecture: untied, each copy trains on a part of the gradient and no error says so.
+
+    The average has to keep it as well, since it is what gets validated and exported.
+    """
+    assert _spawn(_tied_state_worker, tmp_path) == [{"complete": True}] * WORLD_SIZE
+
+
+def _gathered_average_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Update averages while the live model is gathered, accumulating, and waiting for a backward."""
+    _init(rank, world_size, init_file)
+
+    def loss(model: torch.nn.Module) -> torch.Tensor:
+        return ((model(_TP_INPUT) - _TP_TARGET) ** 2).mean() / 2
+
+    try:
+        common: dict[str, Any] = {"device": "cpu", "reshard_after_forward": False}
+        for strategy in (
+            FullyShardedDataParallelStrategy(**common),
+            FullyShardedDataParallelStrategy(**common, shard_modules=["up"]),
+            FullyShardedTensorParallelStrategy(**common, tensor_parallel_size=2, parallel_modules=_PLAN),
+        ):
+            runs = [_prepared(s, _MLPModel) for s in (strategy, SingleDeviceStrategy(device="cpu"))]
+            for _ in range(3):
+                for model, average, optimizer in runs:
+                    # An unsynchronized micro-step keeps its gradient on the gathered parameters.
+                    sync_gate(model, False)
+                    loss(model).backward()
+                    with torch.no_grad():
+                        model(_TP_INPUT)
+                    average.update_parameters(model)
+                    sync_gate(model, True)
+                    pending = loss(model)
+                    average.update_parameters(model)
+                    pending.backward()
+                    optimizer.step()
+                    optimizer.zero_grad()
+                    # A later optimizer segment runs the model frozen, so no backward reshards it.
+                    model.requires_grad_(False)
+                    model(_TP_INPUT)
+                    average.update_parameters(model)
+                    model.requires_grad_(True)
+            (model, average, _), (dense, dense_average, _) = runs
+            _assert_same_state(average, dense_average)
+            _assert_same_state(model, dense)
+        _report(result_dir, rank, {"updates": int(average.n_averaged)})
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_averages_follow_a_model_its_last_forward_left_gathered(tmp_path: pathlib.Path) -> None:
+    """``reshard_after_forward=False`` must not decide which training flows an average can follow.
+
+    A segment re-running the averaged model without training it leaves gathered parameters behind.
+    Resharding them for the average must cost the run neither a gradient still accumulating nor a
+    backward still pending, so the live model is compared with the dense one as well.
+    """
+    assert _spawn(_gathered_average_worker, tmp_path) == [{"updates": 9}] * WORLD_SIZE
+
+
 def _checkpoint_learner(
     strategy: FullyShardedDataParallelStrategy | DistributedDataParallelStrategy, *, resume: bool
 ) -> Any:

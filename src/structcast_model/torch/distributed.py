@@ -21,7 +21,7 @@ import os
 import pickle
 import random
 import re
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import TYPE_CHECKING, Any, Literal, ParamSpec, TypeGuard, TypeVar, cast, overload
 
 import numpy as np
@@ -569,8 +569,44 @@ def _seed_average(name: str, shadow: torch.nn.Module, model: torch.nn.Module) ->
         _local(a).copy_(_local(b))
 
 
+def _to_empty(model: torch.nn.Module, device: str) -> None:
+    """Allocate *model*'s storage on *device*, keeping a tensor object registered in several places one object.
+
+    ``Module.to_empty`` replaces a plain tensor leaving meta once per slot holding it, so a tied weight
+    or buffer would come back as independent copies that train apart without an error. ``DTensor``
+    parameters are swapped in place and keep their ties.
+    """
+    slots: dict[int, list[tuple[dict[str, Any], str]]] = {}
+    for module in model.modules():
+        for tensors in cast(tuple[dict[str, Any], ...], (module._parameters, module._buffers)):
+            for name, tensor in tensors.items():
+                if tensor is not None:
+                    slots.setdefault(id(tensor), []).append((tensors, name))
+    model.to_empty(device=device)
+    for (owner, key), *ties in slots.values():
+        for tensors, name in ties:
+            tensors[name] = owner[key]
+
+
+def _update_sharded_average(average: AveragedModel, model: torch.nn.Module) -> None:
+    """Blend *model* into *average* once every parameter it exposes is its local shard.
+
+    With ``reshard_after_forward=False`` a forward no backward follows leaves FSDP2 modules exposing
+    gathered plain parameters, which the average's shards cannot be blended with. A pending backward
+    gathers them again by itself, and gradients still accumulating are kept.
+    """
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.reshard()
+    type(average).update_parameters(average, model)
+
+
 def _localize_average(average: AveragedModel) -> None:
     """Keep native averaging semantics while passing only local tensors to foreach kernels."""
+    if _fsdp_imports.is_successful:
+        # torch offers no hook before an update reads the live parameters, and the learner already holds
+        # this instance, so the method is overridden on it. A bound method follows a deepcopy.
+        average.update_parameters = MethodType(_update_sharded_average, average)  # type: ignore[method-assign]
     if average.avg_fn is not None:
         fn = average.avg_fn
 
@@ -701,7 +737,7 @@ class _PreparationMixin:
         for name, average in averages.items():
             average.module = shadows[f"ema_{name}"]
             if deferred:
-                average.to_empty(device=self.device)
+                _to_empty(average, self.device)
                 average.n_averaged.zero_()
             model = _innermost_module(wrapped[name])
             if self.initialization_device == "meta":
@@ -737,7 +773,7 @@ class _PreparationMixin:
             if device.type == "cuda":
                 torch.cuda.manual_seed(self.seed)
             for name, model in models.items():
-                model.to_empty(device=self.device)
+                _to_empty(model, self.device)
                 check_rng = device.type == "cpu" and any(
                     isinstance(p, DTensor) and p.device_mesh.size() > 1 for p in model.parameters()
                 )
