@@ -12,7 +12,7 @@ PARAMETERS:
 IMPORTS: {}
 # "MIXED_PRECISION" enables gradient scaling ("torch.amp.GradScaler"), which only applies to
 # float16; bfloat16 autocast (MIXED_PRECISION_TYPE alone) needs no scaler. One parameter carries
-# both, since a scaler that contradicts the type is a build-time error: -p "SHARED:
+# both, since a scaler that contradicts the type is a build-time error: -p "DEFAULT:
 # {mixed_precision_type: null}" is the float32 arm of a precision comparison, "float16" the scaled
 # one.
 # "ACCUMULATE_GRADIENTS" can be set to null or a positive integer to

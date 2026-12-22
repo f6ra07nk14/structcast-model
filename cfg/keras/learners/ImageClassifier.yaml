@@ -22,7 +22,7 @@ IMPORTS: {}
 # "MIXED_PRECISION_TYPE: bfloat16" means exactly that, since the flag is the float16 gradient scaler,
 # while the pairing rule here refuses that combination and the same intent needs
 # "MIXED_PRECISION: true".
-# That pairing rule is also why one parameter carries both fields: -p "SHARED:
+# That pairing rule is also why one parameter carries both fields: -p "DEFAULT:
 # {mixed_precision_type: null}" is the float32 arm of a precision comparison, and the default below
 # is its unscaled bfloat16 one.
 _jinja_yaml_: |-
