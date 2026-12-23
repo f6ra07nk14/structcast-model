@@ -13,7 +13,7 @@
 > — by the annotated templates that already required it. The explicit mode itself is unchanged; what
 > it costs to make typing the default is what changed.
 
-> **Amended 2026-12-23: torch clips across meshes and refuses a gradient scaler.** A plan converts only
+> **Amended 2026-12-23: clipping spans meshes, and `scm torch train` refuses a gradient scaler.** A plan converts only
 > the modules it names, so a run holds plain gradients next to `DTensor` ones under
 > `TensorParallelStrategy`, and `DTensor` gradients on two meshes under
 > `FullyShardedTensorParallelStrategy`. torch refuses to clip or unscale the first mix in one call, and

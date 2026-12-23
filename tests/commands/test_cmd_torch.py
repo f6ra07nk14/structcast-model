@@ -29,7 +29,12 @@ from structcast_model.builders.torch import TorchBuilder, TorchLearnerBuilder
 from structcast_model.commands.cmd_torch import app
 from structcast_model.commands.utils import get_module_outputs as _get_module_outputs, instantiate_object
 from structcast_model.loggers.base import NullLogger
-from structcast_model.torch.distributed import SingleDeviceStrategy
+from structcast_model.torch.distributed import (
+    FullyShardedDataParallelStrategy,
+    FullyShardedTensorParallelStrategy,
+    SingleDeviceStrategy,
+    TensorParallelStrategy,
+)
 from structcast_model.torch.trainer import TorchTrainer, initial_model, restore_training_state
 from tests import CFG_DIR, FIXTURES_DIR
 from tests.fakes import CountingLearner
@@ -49,6 +54,7 @@ assert _FIRST_CALLBACK is not None, "cmd_torch registers every command with a ca
 _CMD_GLOBALS: dict[str, Any] = _FIRST_CALLBACK.__globals__
 
 # Access private functions from cmd_torch via its module globals
+_assemble_learner = _CMD_GLOBALS["_assemble_learner"]
 _instantiate_models = _CMD_GLOBALS["_instantiate_models"]
 _cap_gpu_memory = _CMD_GLOBALS["_cap_gpu_memory"]
 
@@ -222,6 +228,28 @@ class AveragingLearner(SimpleLearner):
             next(self._model.parameters()).add_(1.0)
         self._ema.update_parameters(self._model)
         return criteria
+
+
+class ScalingLearner(SimpleLearner):
+    """A learner written by hand that owns a gradient scaler, as a float16 one does."""
+
+    def __init__(self, *, enabled: bool, **models: torch.nn.Module) -> None:
+        """Keep the scaler next to what every learner here has."""
+        super().__init__(**models)
+        self._scaler = torch.amp.GradScaler(device="cpu", enabled=enabled)
+
+    @property
+    def grad_scalers(self) -> dict[str, Any]:
+        """Return the scaler under the name a generated learner would give it."""
+        return {"optimizer_grad_scaler": self._scaler}
+
+
+class PreparingScalingLearner(ScalingLearner):
+    """The same learner taking the strategy and preparing its own models, the way a generated one does."""
+
+    def __init__(self, *, enabled: bool, __strategy__: Any, **models: torch.nn.Module) -> None:
+        """Prepare the models before the optimizer is built over them."""
+        super().__init__(enabled=enabled, **__strategy__.prepare(models, {}))
 
 
 class GradientLearner(CountingLearner):
@@ -1182,6 +1210,64 @@ def test_train_caps_the_device_it_resolved_rather_than_the_one_asked_for(tmp_pat
         _invoke_train(tmp_path, epochs=1, gpu_memory_fraction=0.5)
 
     assert calls == [("cpu", 0.5)]
+
+
+# ---------------------------------------------------------------------------
+# gradient scalers under the tensor-parallel strategies
+# ---------------------------------------------------------------------------
+
+_TENSOR_PARALLEL_STRATEGIES = [TensorParallelStrategy, FullyShardedTensorParallelStrategy]
+
+
+def _assemble(strategy: Any, learner: Any) -> Any:
+    """Assemble one real model and *learner*, a factory, the way the command does before it trains."""
+    with patch_cmd_globals(instantiate_object=_make_instantiate_fn(training_data=[])):
+        return _assemble_learner(
+            model_patterns=[{"model": MODEL_PATTERN}],
+            input_shapes={"x": (4,)},
+            strategy=strategy,
+            learner_pattern=learner,
+            learner_outputs=None,
+            device="cpu",
+            distributed=True,
+        )[1]
+
+
+@pytest.mark.parametrize("learner", [ScalingLearner, PreparingScalingLearner])
+@pytest.mark.parametrize("strategy", _TENSOR_PARALLEL_STRATEGIES)
+def test_an_enabled_gradient_scaler_is_refused_under_tensor_parallelism(
+    strategy: Any, learner: Any, single_process_gloo: None
+) -> None:
+    """Under some plans torch raises on the first step, under others it says nothing.
+
+    There an overflow in one shard can make some ranks skip a step the others take, and from then on the ranks
+    train different weights. Nothing later in the run reports it, so the run must not start, whichever way the
+    learner was built.
+    """
+    with pytest.raises(ValueError, match=rf"^{strategy.__name__} .*optimizer_grad_scaler.*bfloat16.*float32"):
+        _assemble(strategy(device="cpu", parallel_modules=[("fc", "column")]), partial(learner, enabled=True))
+
+
+@pytest.mark.parametrize("learner", [SimpleLearner, partial(ScalingLearner, enabled=False)], ids=["none", "disabled"])
+@pytest.mark.parametrize("strategy", _TENSOR_PARALLEL_STRATEGIES)
+def test_a_learner_that_scales_nothing_is_accepted_under_tensor_parallelism(
+    strategy: Any, learner: Any, single_process_gloo: None
+) -> None:
+    """The refusal points at bfloat16, whose learner has no scaler, so that way out must be open."""
+    assert _assemble(strategy(device="cpu", parallel_modules=[("fc", "column")]), learner).optimizers
+
+
+def test_a_learner_without_the_scaler_attribute_is_accepted_under_tensor_parallelism(single_process_gloo: None) -> None:
+    """`grad_scalers` is not part of the Learner protocol, so a hand-written learner may lack it."""
+    strategy = TensorParallelStrategy(device="cpu", parallel_modules=[("fc", "column")])
+    learner = _assemble(strategy, GradientLearner)
+    assert not hasattr(learner, "grad_scalers")
+
+
+def test_an_enabled_gradient_scaler_stays_accepted_under_fsdp2_alone(single_process_gloo: None) -> None:
+    """FSDP2 synchronizes an overflow itself, and one refused strategy is a subclass of this supported one."""
+    learner = _assemble(FullyShardedDataParallelStrategy(device="cpu"), partial(ScalingLearner, enabled=True))
+    assert learner.grad_scalers["optimizer_grad_scaler"].is_enabled()
 
 
 # ---------------------------------------------------------------------------

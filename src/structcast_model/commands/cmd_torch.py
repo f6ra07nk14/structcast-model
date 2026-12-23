@@ -325,6 +325,15 @@ def _assemble_learner(
             learner = factory(**models)
             for optimizer in learner.optimizers.values():
                 scm_torch.split_mixed_param_groups(optimizer)
+        if isinstance(strategy, (scm_torch.TensorParallelStrategy, scm_torch.FullyShardedTensorParallelStrategy)):
+            scalers = [name for name, scaler in getattr(learner, "grad_scalers", {}).items() if scaler.is_enabled()]
+            if scalers:
+                raise ValueError(
+                    f"{type(strategy).__name__} cannot train with an enabled gradient scaler, but the learner has "
+                    f"{', '.join(scalers)}: torch cannot unscale plain and DTensor gradients together, and the ranks "
+                    "can disagree about skipping an overflowed step. Build the learner with MIXED_PRECISION: false "
+                    "and MIXED_PRECISION_TYPE: bfloat16, or null for float32."
+                )
         learner_outputs = get_module_outputs(learner, learner_outputs, "learner")
         tracker = scm_torch.TorchTracker.from_criteria(
             learner_outputs, partial(strategy.compile, compile_kw=strategy.compile_kw), distributed

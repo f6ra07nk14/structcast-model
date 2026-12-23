@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 from structcast.core.exceptions import SpecError
-from timm.utils.clip_grad import dispatch_clip_grad
 
 from structcast_model.builders.torch import TorchLearnerBuilder
+from structcast_model.torch import clip_gradients
 from structcast_model.utils.base import load_any
 from tests import CFG_DIR, FIXTURES_DIR
 import torch
@@ -302,7 +302,7 @@ def test_learner_clip_grad_norm_in_script() -> None:
     """Gradient clipping appears in the script; with fp16 it unscales before clipping."""
     params = {"DEFAULT": {"clip_grad_norm": 2.0}}
     script = TorchLearnerBuilder.from_path(LEARNER_YAML)(parameters=params).scripts[0]
-    assert "dispatch_clip_grad" in script
+    assert "clip_gradients" in script
     assert "unscale_" not in script  # bf16 default has no scaler to unscale
     fp16_script = fp16_builder()(parameters={"DEFAULT": {"clip_grad_norm": 2.0}}).scripts[0]
     assert "optimizer_grad_scaler.unscale_(optimizer)" in fp16_script
@@ -312,13 +312,13 @@ def test_learner_no_clip_when_null() -> None:
     """No clipping code when clip_grad_norm is null."""
     params = {"DEFAULT": {"clip_grad_norm": None}}
     script = TorchLearnerBuilder.from_path(LEARNER_YAML)(parameters=params).scripts[0]
-    assert "dispatch_clip_grad" not in script
+    assert "clip_gradients" not in script
     assert "unscale_" not in script
 
 
 @pytest.mark.parametrize("template", ["ConvNeXtV2", "ImageClassifier", "ImageClassifierShowcase", "SmallLanguageModel"])
 def test_learner_clip_grad_norm_is_the_threshold_not_the_p_norm(template: str, tmp_path: Path) -> None:
-    """Every torch learner template must hand `clip_grad_norm` to timm as `value`, never `norm_type`.
+    """Every torch learner template must hand `clip_grad_norm` to the clipper as `value`, never `norm_type`.
 
     `value` is the norm the gradients are scaled down to and `norm_type` is the p of that norm, so
     binding the knob to `norm_type` leaves the threshold at the literal beside it and turns a
@@ -329,17 +329,15 @@ def test_learner_clip_grad_norm_is_the_threshold_not_the_p_norm(template: str, t
     """
     yaml = CFG_DIR / "torch" / "learners" / f"{template}.yaml"
     built = TorchLearnerBuilder.from_path(yaml)(parameters={"DEFAULT": {"clip_grad_norm": 2.0}})
-    assert "dispatch_clip_grad(*_arg0, value=2.0, mode='norm', norm_type=2.0, **_kw0)" in rendered_module(
-        built, tmp_path
-    )
+    module = rendered_module(built, tmp_path)
+    assert "structcast_model.torch.clip_gradients(*_arg0, value=2.0, mode='norm', norm_type=2.0, **_kw0)" in module
 
 
-def test_dispatch_clip_grad_value_is_the_l2_bound() -> None:
-    """What the templates assume of timm: `value` bounds the global norm, and only when exceeded.
+def test_clip_gradients_value_is_the_l2_bound() -> None:
+    """What the templates assume of the clipper: `value` bounds the global norm, and only when exceeded.
 
-    Pinned against the real `dispatch_clip_grad` because the binding above is only correct for as
-    long as this holds; a timm release that renamed or reordered these would otherwise land as a
-    silent change in what every torch template clips at.
+    Pinned against the real `clip_gradients` because the binding above is only correct for as long as
+    this holds.
     """
 
     def gradients() -> list[torch.nn.Parameter]:
@@ -349,12 +347,12 @@ def test_dispatch_clip_grad_value_is_the_l2_bound() -> None:
         return [parameter]
 
     (loose,) = gradients()
-    dispatch_clip_grad(loose, value=100.0, mode="norm", norm_type=2.0)
+    clip_gradients(loose, value=100.0, mode="norm", norm_type=2.0)
     assert loose.grad is not None
     assert loose.grad.norm().item() == pytest.approx(5.0)
 
     (tight,) = gradients()
-    dispatch_clip_grad(tight, value=1.0, mode="norm", norm_type=2.0)
+    clip_gradients(tight, value=1.0, mode="norm", norm_type=2.0)
     assert tight.grad is not None
     assert tight.grad.norm().item() == pytest.approx(1.0)
 
@@ -475,7 +473,7 @@ def test_learner_full_combo_accumulate_clip_mp() -> None:
     assert "optimizer_grad_scaler" in built.mixed_precision_scales
     assert "optimizer_grad_scaler.scale((ce_loss / 4)).backward()" in script
     assert "optimizer_grad_scaler.unscale_(optimizer)" in script
-    assert "dispatch_clip_grad" in script
+    assert "clip_gradients" in script
     assert "if __need_update__:" in script
     assert "__need_update__ = (self._steps - self._accumulation_start) % 4 == 0" in script
 
