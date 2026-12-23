@@ -25,6 +25,8 @@ from structcast_model.torch.distributed import (
     split_mixed_param_groups,
     sync_gate,
 )
+from structcast_model.torch.layers import LazyLayerNorm, LazyRMSNorm
+from structcast_model.torch.trainer import initial_model
 import torch
 
 # ---------------------------------------------------------------------------
@@ -1285,6 +1287,17 @@ def test_meta_preparation_rejects_uninitialized_buffers(single_process_gloo: Non
         model.register_buffer("constant", torch.ones(4), persistent=False)
     with pytest.raises(ValueError, match="constant"):
         strategy.prepare({"model": model}, {})
+
+
+def test_lazy_norms_shaped_on_meta_run_like_the_stock_layers(single_process_gloo: None) -> None:
+    """A sharded strategy defers storage, so the lazy norms must get through the command's meta shape pass."""
+    strategy = FullyShardedDataParallelStrategy(device="cpu")
+    with torch.device(strategy.initialization_device):
+        model = torch.nn.Sequential(LazyRMSNorm(), LazyLayerNorm())
+        initial_model(model, {"input": [4]})
+    prepared = strategy.prepare({"model": model}, {})["model"]
+    x = torch.linspace(-1.0, 2.0, 12).reshape(3, 4)
+    assert torch.equal(prepared(x), torch.nn.Sequential(torch.nn.RMSNorm(4), torch.nn.LayerNorm(4))(x))
 
 
 @pytest.mark.parametrize("sharded", [False, True])
