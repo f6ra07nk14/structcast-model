@@ -13,6 +13,18 @@
 > — by the annotated templates that already required it. The explicit mode itself is unchanged; what
 > it costs to make typing the default is what changed.
 
+> **Amended 2026-12-23: clipping spans meshes, and `scm torch train` refuses a gradient scaler.** A plan converts only
+> the modules it names, so a run holds plain gradients next to `DTensor` ones under
+> `TensorParallelStrategy`, and `DTensor` gradients on two meshes under
+> `FullyShardedTensorParallelStrategy`. torch refuses to clip or unscale the first mix in one call, and
+> to take a total norm over the second. Clipping is supported: `clip_gradients` takes one norm per
+> mesh, combines them into one total and scales every gradient by the same coefficient. Clipping each
+> group by its own norm raises nothing and is wrong. A gradient scaler is refused before training
+> instead, under both strategies: where torch does not raise, it shares an overflow only over the mesh
+> of the first gradient, so ranks can disagree about skipping a step without an error
+> (`pytorch/pytorch#209801`, tracked in #48). Supporting it would mean overriding the private
+> `GradScaler._unscale_grads_`, and bfloat16 needs no scaler.
+
 All three backends gain tensor parallelism behind their existing strategy surfaces, including the
 two-dimensional data×model combinations, with the declaration living in the strategy pattern —
 never in a model template, which must keep running unchanged under `single`/`dp`/`tp`.

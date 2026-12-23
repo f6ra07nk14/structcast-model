@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from functools import partial
+import gc
 from inspect import signature
 import os
 from pathlib import Path
@@ -264,6 +265,22 @@ def _tear_down_failed_rank() -> None:
     (abort or torch.distributed.destroy_process_group)()
 
 
+def _tear_down_finished_rank(distributed: bool) -> None:
+    """Destroy the process group of a finished run, once nothing holds the wrapped models anymore.
+
+    gloo stops its threads only when the last reference to the group is dropped, and a DDP wrapper holds one.
+    A wrapper that outlives the call joins them later, while holding the GIL that a thread still releasing its
+    last broadcast may be waiting for: the finished run then hangs, or aborts at interpreter exit. The caller
+    drops its own references first; the collection is for the cycles the wrappers sit in.
+
+    Args:
+        distributed (bool): Whether the run joined a process group at all.
+    """
+    if distributed:
+        gc.collect()
+        torch.distributed.destroy_process_group()
+
+
 def _cap_gpu_memory(device: str, fraction: float | None) -> None:
     """Cap the run's CUDA device at *fraction* of its memory.
 
@@ -325,6 +342,15 @@ def _assemble_learner(
             learner = factory(**models)
             for optimizer in learner.optimizers.values():
                 scm_torch.split_mixed_param_groups(optimizer)
+        if isinstance(strategy, (scm_torch.TensorParallelStrategy, scm_torch.FullyShardedTensorParallelStrategy)):
+            scalers = [name for name, scaler in getattr(learner, "grad_scalers", {}).items() if scaler.is_enabled()]
+            if scalers:
+                raise ValueError(
+                    f"{type(strategy).__name__} cannot train with an enabled gradient scaler, but the learner has "
+                    f"{', '.join(scalers)}: torch cannot unscale plain and DTensor gradients together, and the ranks "
+                    "can disagree about skipping an overflowed step. Build the learner with MIXED_PRECISION: false "
+                    "and MIXED_PRECISION_TYPE: bfloat16, or null for float32."
+                )
         learner_outputs = get_module_outputs(learner, learner_outputs, "learner")
         tracker = scm_torch.TorchTracker.from_criteria(
             learner_outputs, partial(strategy.compile, compile_kw=strategy.compile_kw), distributed
@@ -594,8 +620,8 @@ def train(  # noqa: PLR0913, PLR0917
         if distributed:
             _tear_down_failed_rank()
         raise
-    if distributed:
-        torch.distributed.destroy_process_group()
+    del models, learner, trainer
+    _tear_down_finished_rank(distributed)
 
 
 __all__ = ["app"]

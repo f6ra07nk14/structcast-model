@@ -6,6 +6,7 @@ without a learned table — can only be checked on the generated model.
 """
 
 from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 from types import ModuleType
 
 import pytest
@@ -84,3 +85,16 @@ def test_generated_blocks_are_addressable_for_per_block_sharding(model: torch.nn
 
     assert matched == [f"backbone.block{i}" for i in range(4)]
     assert all(type(paths[path]) is type(paths["backbone.block0"]) for path in matched)
+
+
+def test_a_head_count_that_does_not_divide_the_width_is_refused(tmp_path: Path) -> None:
+    """Dimension 10 cut into 4 heads leaves two features over, which must not turn into a fifth head."""
+    TorchBuilder.from_path(MODEL_YAML)(parameters={"tiny": {"dim": 10, "heads": 4, "depth": 1}})(tmp_path / "model.py")
+    spec = spec_from_file_location("indivisible_heads", tmp_path / "model.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module: ModuleType = module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    with pytest.raises(RuntimeError, match="shapes cannot be multiplied"):
+        module.Model()(torch.arange(8).unsqueeze(0))

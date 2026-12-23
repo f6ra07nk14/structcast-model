@@ -1,12 +1,13 @@
 """Trainer for PyTorch models."""
 
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import TypeAdapter, ValidationError
+from torch.nn.modules.batchnorm import _BatchNorm
 
 from structcast_model import checkpoints
 from structcast_model.base_trainer import BaseInfo, BaseTrainer, BestCriterion, Learner
@@ -105,6 +106,25 @@ def autocast_inputs(inputs: Any, device_type: str) -> AbstractContextManager[Any
     return nullcontext() if dtype is None else torch.autocast(device_type, dtype=dtype)
 
 
+@contextmanager
+def _batch_norm_out_of_training(model: torch.nn.Module) -> Iterator[None]:
+    """Clear the training flag of every BatchNorm layer in *model*, and give each its own value back on exit.
+
+    Their training forward cannot run on meta: `SyncBatchNorm` rejects non-GPU input once a process group exists,
+    and `BatchNorm(momentum=None)` reads its step counter. Only their own flags are cleared, neither those of their
+    children nor the rest of the model's, because a training-only branch must still run for its lazy layers to get
+    their shapes.
+    """
+    flags = [(m, m.training) for m in model.modules() if isinstance(m, _BatchNorm)]
+    for layer, _ in flags:
+        layer.training = False
+    try:
+        yield
+    finally:
+        for layer, training in flags:
+            layer.training = training
+
+
 def initial_model(model: Any, shapes: dict[str, Any] | None = None) -> tuple[Any, Any]:
     """Initialize the model by creating dummy inputs based on the provided shapes and running a forward pass.
 
@@ -126,7 +146,8 @@ def initial_model(model: Any, shapes: dict[str, Any] | None = None) -> tuple[Any
         if isinstance(raw, torch.nn.Module):
             if inputs is None:
                 return None
-            with autocast_inputs(inputs, device_type):
+            batch_norm = _batch_norm_out_of_training(raw) if device_type == "meta" else nullcontext()
+            with batch_norm, autocast_inputs(inputs, device_type):
                 return raw(**inputs)
         if isinstance(raw, Mapping):
             res = {k: _init(v) for k, v in raw.items()}

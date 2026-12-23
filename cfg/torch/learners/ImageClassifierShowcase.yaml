@@ -68,15 +68,15 @@ LEARNERS:
           _jinja_yaml_: |-
             lr: {{lr}}
             weight_decay: {{weight_decay}}
-    # "clip_grad_norm" is the L2 threshold the global gradient norm is scaled down to -- timm's
-    # "value", the bound the Flax and Keras twins spell "max_norm" and "global_clipnorm".
+    # "clip_grad_norm" is the L2 threshold the global gradient norm is scaled down to -- the
+    # clipper's "value", the bound the Flax and Keras twins spell "max_norm" and "global_clipnorm".
     _jinja_yaml_: |-
       {% if clip_grad_norm is none %}
       CLIP: null
       {% else %}
       CLIP:
         - _obj_
-        - _addr_: timm.utils.clip_grad.dispatch_clip_grad
+        - _addr_: structcast_model.torch.layers.clip_gradients
         - _bind_: {value: {{clip_grad_norm}}, mode: norm, norm_type: 2.0}
       {% endif %}
     EXTRA: {}

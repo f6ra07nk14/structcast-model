@@ -1,5 +1,6 @@
 """Lazy normalization layer."""
 
+from contextlib import nullcontext
 from typing import Any
 
 from torch.nn import LayerNorm, RMSNorm, UninitializedParameter
@@ -19,7 +20,8 @@ class _RMSNorm(RMSNorm):
 
     def forward(self, x: Tensor) -> Tensor:
         """Normalize ``x`` in its own dtype with autocast disabled and the weight cast to that dtype."""
-        with autocast(device_type=x.device.type, enabled=False):
+        # Meta has no autocast, and torch.compile cannot trace `torch.amp.is_autocast_available` before torch 2.12.
+        with nullcontext() if x.device.type == "meta" else autocast(device_type=x.device.type, enabled=False):
             weight = None if self.weight is None else self.weight.to(x.dtype)
             return rms_norm(x, self.normalized_shape, weight, self.eps)
 
@@ -32,7 +34,7 @@ class _LayerNorm(LayerNorm):
 
     def forward(self, input: Tensor) -> Tensor:
         """Normalize ``input`` in its own dtype with autocast disabled and the weight and bias cast to that dtype."""
-        with autocast(device_type=input.device.type, enabled=False):
+        with nullcontext() if input.device.type == "meta" else autocast(device_type=input.device.type, enabled=False):
             weight = None if self.weight is None else self.weight.to(input.dtype)
             bias = None if self.bias is None else self.bias.to(input.dtype)
             return layer_norm(input, self.normalized_shape, weight, bias, self.eps)
