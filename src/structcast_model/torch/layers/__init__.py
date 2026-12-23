@@ -6,6 +6,7 @@ from structcast_model.torch.layers.checkpointing import GradientCheckpointingLay
 from structcast_model.torch.layers.concatenate import Concat, Concatenate
 from structcast_model.torch.layers.criteria_tracker import CriteriaTracker
 from structcast_model.torch.layers.fold import FoldExt, UnfoldExt
+from structcast_model.torch.layers.grn import GlobalResponseNorm
 from structcast_model.torch.layers.lazy_norm import LazyLayerNorm, LazyRMSNorm
 from structcast_model.torch.layers.permute import Permute, ToChannelFirst, ToChannelLast
 from structcast_model.torch.layers.reinmax import reinmax
@@ -17,6 +18,7 @@ __all__ = [
     "Concatenate",
     "CriteriaTracker",
     "FoldExt",
+    "GlobalResponseNorm",
     "GradientCheckpointingLayer",
     "LazyLayerNorm",
     "LazyRMSNorm",

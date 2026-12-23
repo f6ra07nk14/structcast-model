@@ -78,17 +78,20 @@ CausalSelfAttention:
     {% set head_dim = dim // heads %}
     {% set half_dim = head_dim // 2 %}
     FLOW:
-      # (batch, seq, dim) -> (batch, seq, 3 * dim), split back into three (batch, seq, dim) tensors.
-      - [inp, qkv, qkv_proj, [_obj_, {_addr_: torch.nn.Linear}, {_call_: {in_features: {{dim}}, out_features: {{3 * dim}}}}]]
+      # (batch, seq, dim) -> (batch, seq, 3 * dim) -> (batch, seq, heads, {{3 * head_dim}}), split into
+      # three (batch, seq, heads, {{head_dim}}) tensors. The heads are the outer axis of the fused
+      # features and their count is inferred, so under the "column" split of tensor parallelism every
+      # rank holds whole heads as plain tensors, and the rotation and the kernel run on local data. The
+      # projection is as wide as "heads" whole heads, so "out_proj" refuses a head count that does not
+      # divide dim, where the inferred count alone would accept another one.
+      - [inp, qkv, qkv_proj, [_obj_, {_addr_: torch.nn.Linear}, {_call_: {in_features: {{dim}}, out_features: {{3 * heads * head_dim}}}}]]
+      - [qkv, qkv, split_heads, [_obj_, {_addr_: torch.nn.Unflatten}, {_call_: {dim: -1, unflattened_size: [-1, {{3 * head_dim}}]}}]]
       - INPUTS: qkv
         OUTPUTS: [query, key, value]
         NAME: split_qkv
-        LAYER: [_obj_, {_addr_: structcast_model.torch.layers.Split}, {_call_: {split_size_or_sections: {{dim}}, dim: -1}}]
-      # (batch, seq, dim) -> (batch, seq, heads, {{head_dim}}) -> (batch, heads, seq, {{head_dim}}).
-      # One instance of each shape layer serves all three tensors, since neither holds any state.
-      - [query, query, split_heads, [_obj_, {_addr_: torch.nn.Unflatten}, {_call_: {dim: -1, unflattened_size: [{{heads}}, {{head_dim}}]}}]]
-      - [key, key, split_heads]
-      - [value, value, split_heads]
+        LAYER: [_obj_, {_addr_: structcast_model.torch.layers.Split}, {_call_: {split_size_or_sections: {{head_dim}}, dim: -1}}]
+      # (batch, seq, heads, {{head_dim}}) -> (batch, heads, seq, {{head_dim}}).
+      # One instance of the layer serves all three tensors, since it holds no state.
       - [query, query, heads_first, [_obj_, {_addr_: structcast_model.torch.layers.Permute}, {_call_: {dims: [2, 1, 3]}}]]
       - [key, key, heads_first]
       - [value, value, heads_first]

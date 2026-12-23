@@ -84,11 +84,36 @@ class UnfoldExt(LazyModuleMixin, Unfold):
             )
 
 
-class FoldExt(LazyModuleMixin, Fold):
-    """Extended Fold Layer (Channel)."""
+class _GridFold(Fold):
+    """:class:`torch.nn.Fold` that takes its blocks as a grid.
 
-    cls_to_become = Fold  # type: ignore[assignment]
+    Private: it is what :class:`FoldExt` becomes, so that the materialized layer keeps this ``forward``.
+    """
+
     input_size: tuple[int, ...]
+
+    def forward(self, input: Tensor) -> Tensor:
+        """Fold a (N, C * prod(kernel_size), H', W') grid of blocks.
+
+        Raises:
+            ValueError: If the grid is not the one the output size was inferred from. :class:`torch.nn.Fold` checks
+                only the number of blocks and would fold another grid of as many into the wrong shape.
+        """
+        if input.shape[2:] != self.input_size:
+            raise ValueError(f"Expected a {tuple(self.input_size)} grid of blocks, got {tuple(input.shape[2:])}.")
+        return super().forward(input.flatten(2))
+
+
+class FoldExt(LazyModuleMixin, _GridFold):
+    """:class:`torch.nn.Fold` that infers its output size from the grid of blocks it is given.
+
+    The input is (N, C * prod(kernel_size), H', W'), with H' x W' blocks. The first grid fixes the output size, and any
+    other grid is refused. The output of :class:`UnfoldExt` keeps its blocks in one axis, so it needs
+    ``.unflatten(-1, unfold.output_size)`` first. That layer keeps the size of its first input in the same way, so its
+    ``output_size`` describes only inputs of that size.
+    """
+
+    cls_to_become = _GridFold
     output_padding: int | tuple[int, ...]
 
     def __init__(
