@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from functools import partial
 import logging
 from pathlib import Path
 from shutil import copytree
 from typing import Any
 
 import pytest
+from timm.layers import BatchNormAct2d
 from torch.nn import Module
 
 from structcast_model.base_trainer import BaseInfo, SimpleDataProvider
@@ -251,6 +253,74 @@ def test_initial_model_runs_low_precision_inputs_through_float32_parameters() ->
     assert inputs["input"].dtype is torch.bfloat16
     assert next(model.parameters()).dtype is torch.float32
     assert outputs.dtype is torch.bfloat16
+
+
+class _BatchNormBranches(Module):
+    """BatchNorm layers in every state the meta shape pass meets, beside a branch that runs in training only."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lazy = torch.nn.LazyBatchNorm2d()
+        self.fused = BatchNormAct2d(3, drop_layer=torch.nn.Dropout)
+        self.fused.momentum = None
+        self.frozen = BatchNormAct2d(3, drop_layer=torch.nn.Dropout)
+        self.frozen.training = False  # its children stay in training mode, unlike after `eval()`
+        self.auxiliary = torch.nn.LazyConv2d(2, 1)
+        self.failure: Exception | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run the layers, then the training-only branch."""
+        if self.failure is not None:
+            raise self.failure
+        assert self.fused.drop.training
+        x = self.frozen(self.fused(self.lazy(x)))
+        return self.auxiliary(x) if self.training else x
+
+
+@pytest.mark.parametrize(
+    "layer", [torch.nn.SyncBatchNorm, partial(torch.nn.BatchNorm2d, momentum=None)], ids=["sync", "cumulative"]
+)
+def test_initial_model_runs_batch_norm_on_meta(single_process_gloo: None, layer: Any) -> None:
+    """A model holding these layers must reach a sharded strategy, which takes its shapes on meta.
+
+    Their training forward cannot run there: one rejects input that is not on a GPU as soon as a process group
+    exists, the other reads its step counter.
+    """
+    with torch.device("meta"):
+        model = torch.nn.Sequential(layer(3))
+        _, outputs = initial_model(model, shapes={"input": [3, 4, 4]})
+    assert outputs.shape == (1, 3, 4, 4)
+
+
+def test_initial_model_takes_only_batch_norm_out_of_training_on_meta() -> None:
+    """The rest of the model must see training mode, or a training-only branch keeps its lazy layers unshaped."""
+    with torch.device("meta"):
+        model = _BatchNormBranches()
+        flags = [module.training for module in model.modules()]
+        _, outputs = initial_model(model, shapes={"x": [3, 4, 4]})
+    assert outputs.shape == (1, 2, 4, 4)
+    assert model.auxiliary.weight.shape == (2, 3, 1, 1)
+    assert model.lazy.weight.shape == model.lazy.get_buffer("running_mean").shape == (3,)
+    assert [module.training for module in model.modules()] == flags
+
+
+def test_initial_model_restores_batch_norm_when_the_meta_forward_raises() -> None:
+    """A caller that handles the error must not go on with BatchNorm layers that no longer train."""
+    with torch.device("meta"):
+        model = _BatchNormBranches()
+        flags = [module.training for module in model.modules()]
+        model.failure = RuntimeError("no such shape")
+        with pytest.raises(RuntimeError, match="no such shape"):
+            initial_model(model, shapes={"x": [3, 4, 4]})
+    assert [module.training for module in model.modules()] == flags
+
+
+def test_initial_model_leaves_batch_norm_in_training_on_a_real_device() -> None:
+    """The dummy forward has always counted as a training step there, and only meta is an exception."""
+    model = torch.nn.BatchNorm2d(3)
+    initial_model(model, shapes={"input": [3, 4, 4]})
+    assert model.num_batches_tracked is not None
+    assert model.num_batches_tracked.item() == 1
 
 
 def test_autocast_inputs_is_a_null_context_for_float32_inputs() -> None:

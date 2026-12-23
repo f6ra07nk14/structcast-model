@@ -148,6 +148,31 @@ def test_norm_runs_kernel_in_input_dtype_outside_autocast(
         assert layer.bias.dtype == torch.float32
 
 
+@pytest.mark.parametrize(
+    ("cls", "kwargs"),
+    [
+        pytest.param(LazyRMSNorm, {}, id="rms"),
+        pytest.param(LazyRMSNorm, {"elementwise_affine": False}, id="rms-no-affine"),
+        pytest.param(LazyLayerNorm, {}, id="layer"),
+        pytest.param(LazyLayerNorm, {"bias": False}, id="layer-no-bias"),
+        pytest.param(LazyLayerNorm, {"elementwise_affine": False}, id="layer-no-affine"),
+    ],
+)
+def test_lazy_norm_takes_its_shapes_on_the_meta_device(cls: Any, kwargs: dict[str, Any]) -> None:
+    """Run the shape pass of the sharded strategies, which build the model on meta, where autocast does not exist.
+
+    The second call runs the materialized class, whose forward has to work there as well.
+    """
+    layer = cls(channels=2, device="meta", **kwargs)
+    x = torch.empty(2, 3, 4, 5, device="meta", dtype=torch.bfloat16)
+    for _ in range(2):
+        out = layer(x)
+        assert (out.shape, out.dtype, out.device.type) == (x.shape, torch.bfloat16, "meta")
+    assert not isinstance(layer, LazyModuleMixin)
+    assert layer.normalized_shape == (4, 5)
+    assert all(param.is_meta and param.shape == (4, 5) for param in layer.parameters())
+
+
 @pytest.mark.parametrize("cls", LAZY)
 @pytest.mark.parametrize("affine", [True, False], ids=["affine", "no-affine"])
 @pytest.mark.parametrize(("device", "dtype"), AUTOCAST_CASES)

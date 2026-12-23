@@ -115,9 +115,9 @@ Block:
       - ["eval: residual + projected", out]
 SelfAttention:
   # The bidirectional twin of the "CausalSelfAttention" section of "SmallLanguageModel.yaml": same two
-  # "torch.nn.Linear" projections and the same head-split flow lines, without the rotary embedding
-  # (the position table in the root carries order) and with "is_causal=False", since an image patch
-  # may read every other patch.
+  # "torch.nn.Linear" projections, without the rotary embedding (the position table in the root
+  # carries order) and with "is_causal=False", since an image patch may read every other patch. The
+  # head split differs, because the fused projection keeps timm's layout here.
   # Splitting the fused projection into three (batch, tokens, dim) tensors and unflattening each into
   # (heads, {{dim // heads}}) reproduces timm's "reshape(B, N, 3, H, D).permute(2, 0, 3, 1, 4)": the
   # fused output is laid out as q, k, v each of "dim" contiguous features, heads-major within each.

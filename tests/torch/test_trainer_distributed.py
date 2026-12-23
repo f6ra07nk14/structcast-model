@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from datetime import timedelta
 from functools import partial
+from importlib.util import module_from_spec, spec_from_file_location
 import pathlib
 from shutil import copytree
 import traceback
@@ -23,6 +24,7 @@ from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
 
 from structcast_model import checkpoints
 from structcast_model.base_trainer import SimpleDataProvider
+from structcast_model.builders.torch import TorchBuilder
 from structcast_model.loggers.base import NullLogger
 from structcast_model.torch.distributed import (
     DistributedDataParallelStrategy,
@@ -34,9 +36,12 @@ from structcast_model.torch.distributed import (
 )
 from structcast_model.torch.layers import clip_gradients
 from structcast_model.torch.trainer import TorchTracker, TorchTrainer, TrainingStateSaver, restore_training_state
+from structcast_model.utils.base import load_any
+from tests import TEST_DIR
 import torch
 import torch.distributed as dist
 
+CFG_DIR = TEST_DIR.parent / "cfg" / "torch"
 WORLD_SIZE = 2
 
 
@@ -514,6 +519,86 @@ def test_fsdp2_tensor_parallel_trains_the_model_one_process_would_have(tmp_path:
         assert result["placements"]["up.weight"][-1] == "Shard(dim=0)"
         assert result["placements"]["down.weight"][-1] == "Shard(dim=1)"
     _assert_matches_one_process(results)
+
+
+_TOKENS = torch.arange(0, 126, 7).reshape(2, 9) % 65
+"""Two sequences of eight tokens and their successors, within the vocabulary of the generated model."""
+
+
+def _language_model(directory: str) -> torch.nn.Module:
+    """Build the model generated into *directory*, with the same weights in every process."""
+    spec = spec_from_file_location("small_language_model", pathlib.Path(directory) / "model.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    torch.manual_seed(0)
+    return module.Model()
+
+
+def _language_model_step(model: torch.nn.Module) -> float:
+    """Train one step of next-token prediction and return its loss."""
+    optimizer = torch.optim.SGD(model.parameters(), lr=1.0)
+    loss = torch.nn.functional.cross_entropy(model(_TOKENS[:, :-1]).flatten(0, 1), _TOKENS[:, 1:].flatten())
+    loss.backward()
+    optimizer.step()
+    return float(loss.detach())
+
+
+def _language_model_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Split the generated language model over both ranks, with and without FSDP2, and train each one step."""
+    _init(rank, world_size, init_file)
+    try:
+        plan = load_any(str(pathlib.Path(result_dir) / "tp.yaml"))[2]["_bind_"]["parallel_modules"]
+        strategies: dict[str, Any] = {
+            "tp": TensorParallelStrategy(device="cpu", parallel_modules=plan),
+            "fsdp2_tp": FullyShardedTensorParallelStrategy(device="cpu", tensor_parallel_size=2, parallel_modules=plan),
+        }
+        results = {}
+        for name, strategy in strategies.items():
+            model = strategy.wrap(OrderedDict(model=_language_model(result_dir)))["model"]
+            loss = _language_model_step(model)
+            qkv = model.get_parameter("backbone.block0.causal_self_attention.qkv_proj.weight")
+            results[name] = {
+                "loss": loss,
+                "local_qkv": tuple(qkv.to_local().shape),
+                "parameters": {n: _full(p) for n, p in model.named_parameters()},
+            }
+        _report(result_dir, rank, results)
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_the_shipped_language_model_trains_split_as_it_would_on_one_process(tmp_path: pathlib.Path) -> None:
+    """The rotary embedding and the attention kernel of the generated model must work on each rank's own heads.
+
+    A `DTensor` reaching the rotation is refused there, and a rank holding anything but whole heads
+    would train another model without an error. The plan is the one `cfg/torch/strategies/tp.yaml`
+    keeps commented for this model: uncommenting it into a file that loads is what keeps it honest.
+    """
+    pytest.importorskip("torch.distributed.fsdp")
+    dim = 32
+    TorchBuilder.from_path(CFG_DIR / "models" / "SmallLanguageModel.yaml")(
+        parameters={"tiny": {"dim": dim, "heads": 4, "depth": 2}}
+    )(tmp_path / "model.py")
+    lines = (CFG_DIR / "strategies" / "tp.yaml").read_text().splitlines()
+    plan = [line.replace('# - ["backbone', '- ["backbone') for line in lines if ".self_attention." not in line]
+    (tmp_path / "tp.yaml").write_text("\n".join(plan))
+    reference = _language_model(str(tmp_path))
+    initial = {name: p.detach().clone() for name, p in reference.named_parameters()}
+    loss = _language_model_step(reference)
+
+    for result in _spawn(_language_model_worker, tmp_path):
+        for split in (result["tp"], result["fsdp2_tp"]):
+            assert split["local_qkv"] == (3 * dim // WORLD_SIZE, dim)
+            assert split["loss"] == pytest.approx(loss, rel=1e-5)
+            assert split["parameters"].keys() == initial.keys()
+            for name, value in reference.named_parameters():
+                assert not torch.allclose(value, initial[name], atol=1e-5), name
+                assert torch.allclose(split["parameters"][name], value, atol=1e-6), name
 
 
 def _data_coordinates_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
