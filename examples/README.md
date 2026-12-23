@@ -264,8 +264,9 @@ therefore addressable as `backbone.block*`, which is what the per-block sharding
 [`cfg/torch/strategies/fsdp2.yaml`](../cfg/torch/strategies/fsdp2.yaml) matches on.
 
 Causal self-attention is not a package layer but a `CausalSelfAttention` section of that
-configuration: two `torch.nn.Linear` projections around flow lines that split the fused qkv output
-(`Split`), reshape it into heads (`torch.nn.Unflatten` and `Permute`), and call
+configuration: two `torch.nn.Linear` projections around flow lines that reshape the fused qkv
+output into heads (`torch.nn.Unflatten`), split every head into its query, key and value (`Split`),
+move the heads in front of the sequence (`Permute`), and call
 `torch.nn.functional.scaled_dot_product_attention(..., is_causal=True)`, whose kernel applies the
 causal mask without materializing one. Positions come from a rotary embedding computed in the same
 section from the sequence length of the actual input, so there is no learned position table and no

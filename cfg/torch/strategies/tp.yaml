@@ -10,8 +10,10 @@
 #
 # The plan below is written for cfg/torch/models/VisionTransformer.yaml and must be adapted to the
 # model it runs on: a pattern matching no module anywhere is refused at wrap time. Every generated
-# block exposes the same four layers -- swap self_attention for causal_self_attention under
-# cfg/torch/models/SmallLanguageModel.yaml (commented below).
+# block exposes the same four layers. For cfg/torch/models/SmallLanguageModel.yaml, replace the two
+# self_attention entries with the commented ones. They differ in name, and qkv_proj in style too: that
+# model lays its fused qkv projection out head by head, so a plain column split hands every rank
+# whole heads, provided the number of ranks divides its head count.
 - _obj_
 - _addr_: structcast_model.torch.distributed.TensorParallelStrategy
 - _bind_:
@@ -21,7 +23,7 @@
       - ["backbone.block*.linear", column]
       - ["backbone.block*.linear_1", row]
       # SmallLanguageModel.yaml, whose attention is causal:
-      # - ["backbone.block*.causal_self_attention.qkv_proj", column_heads]
+      # - ["backbone.block*.causal_self_attention.qkv_proj", column]
       # - ["backbone.block*.causal_self_attention.out_proj", row]
       # Any ParallelStyle the vocabulary lacks, as an object pattern:
       # - ["head", [_obj_, {_addr_: torch.distributed.tensor.parallel.ColwiseParallel}, _call_]]

@@ -791,7 +791,7 @@ def test_tensor_parallel_takes_a_style_instance_from_the_plan(single_process_glo
 
 
 def test_the_column_heads_style_keeps_its_output_a_dtensor() -> None:
-    """An attention head reshape must see the sharded head count, which a local tensor hides."""
+    """An attention head reshape must see the full head count, which a local tensor hides."""
     parallel = pytest.importorskip("torch.distributed.tensor.parallel")
     style = distributed._parallel_style("column_heads")
 
