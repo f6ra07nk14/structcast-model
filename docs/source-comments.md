@@ -374,7 +374,7 @@ code, and the note itself.
 | 400 | `for name, module in models.items():` | The old-torch fallback saved wrapper-free keys, so it must load into the innermost module of whatever wrappers the CLI applied. |
 | 406 | `api.set_model_state_dict(module, model_states.get(name, {}), options=self._load_options...` | `.get`, because the ranks the tensors are broadcast to hold none of them: what the state must carry was checked above, on the rank that was handed it. |
 | 679 | `if not stripped or stripped == "_orig_mod":` | The root (or its compile wrapper's inner module) is never a match: wrap shards it last unconditionally, and a catch-all pattern must not shard it twice. |
-| 777 | `return ColwiseParallel(use_local_output=False)` | The attention shape: the projection's output stays a DTensor, so the head reshape that consumes it sees the sharded head count instead of the full one. |
+| 777 | `return ColwiseParallel(use_local_output=False)` | The attention shape: the projection's output stays a DTensor, so the head reshape that consumes it sees the full head count instead of this rank's share. |
 | 946 | `dtypes: dict[str, Any] = {k: _DTYPES[v] for k, v in self.mp_policy.items()}` | Any-valued because a dict[str, dtype] unpacked as **kwargs is checked against every MixedPrecisionPolicy field, including the bool cast_forward_inputs no dtype ever fills. |
 | 950 | `for name, model in models.items():` | Every model is validated before any is sharded: a tie violation surfacing halfway would leave the earlier models already irrecoverably sharded. |
 | 953 | `for _, submodule in reversed(matched[name]):` | Reversed pre-order shards descendants before ancestors; the other order makes an ancestor claim its whole subtree and re-sharding the descendant then throws. |
