@@ -113,7 +113,7 @@ Block:
         OUTPUTS: _
         LAYER:
           - _obj_
-          - _addr_: timm.layers.grn.GlobalResponseNorm
+          - _addr_: structcast_model.torch.layers.GlobalResponseNorm
           - _call_: {dim: "eval: {{fout}} * {{mlp_ratio}}", eps: {{norm_eps}}, channels_last: true}
       - [_, _, [_obj_, {_addr_: torch.nn.LazyLinear}, {_call_: {out_features: {{fout}}}}]]
       - [_, _, [_obj_, {_addr_: structcast_model.torch.layers.ToChannelFirst}, _call_]]

@@ -18,8 +18,9 @@ from torch.distributed.fsdp import fully_shard
 
 from structcast_model.builders.torch import TorchBuilder, TorchLearnerBuilder
 from structcast_model.commands.utils import path_or_any_parser
-from structcast_model.torch.distributed import matched_shard_modules
+from structcast_model.torch.distributed import FullyShardedDataParallelStrategy, matched_shard_modules
 from structcast_model.torch.layers import GradientCheckpointingLayer
+from structcast_model.torch.trainer import initial_model
 from tests import TEST_DIR
 import torch
 
@@ -254,6 +255,31 @@ def test_a_one_block_preset_renders_without_stochastic_depth(
 
     assert rates
     assert set(rates) == {0.0}
+
+
+def test_convnext_v2_built_on_meta_runs_under_fsdp2(
+    single_process_gloo: None, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Every layer the template names must take its shapes on meta and initialize itself once it has storage.
+
+    That is how `scm torch train` starts a sharded run. timm's GRN has no `reset_parameters`, so with it `prepare`
+    refused the whole model.
+    """
+    parameters: dict[str, Any] = {
+        "atto": {"dims": [4, 8, 8, 16], "depths": [1, 1, 1, 1]},
+        "SHARED": {"num_classes": 10},
+    }
+    module_path = tmp_path_factory.mktemp("meta") / "model.py"
+    TorchBuilder.from_path(CONVNEXT_YAML)(parameters=parameters)(module_path)
+    strategy = FullyShardedDataParallelStrategy(device="cpu")
+    with torch.device(strategy.initialization_device):
+        model = _load(module_path).Model()
+        initial_model(model, {"image": [3, 32, 32]})
+
+    logits = strategy.prepare({"model": model}, {})["model"](torch.randn(2, 3, 32, 32))
+
+    assert logits.shape == (2, 10)
+    assert logits.isfinite().all()
 
 
 def test_image_classifier_learner_lowers_the_loss_on_a_fixed_batch(
