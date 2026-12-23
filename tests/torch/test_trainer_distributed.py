@@ -30,9 +30,9 @@ from structcast_model.torch.distributed import (
     FullyShardedTensorParallelStrategy,
     SingleDeviceStrategy,
     TensorParallelStrategy,
-    clip_gradients,
     sync_gate,
 )
+from structcast_model.torch.layers import clip_gradients
 from structcast_model.torch.trainer import TorchTracker, TorchTrainer, TrainingStateSaver, restore_training_state
 import torch
 import torch.distributed as dist

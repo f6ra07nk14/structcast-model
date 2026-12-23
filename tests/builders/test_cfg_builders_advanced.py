@@ -10,7 +10,7 @@ import pytest
 from structcast.core.exceptions import SpecError
 
 from structcast_model.builders.torch import TorchLearnerBuilder
-from structcast_model.torch import clip_gradients
+from structcast_model.torch.layers import clip_gradients
 from structcast_model.utils.base import load_any
 from tests import CFG_DIR, FIXTURES_DIR
 import torch
@@ -330,7 +330,9 @@ def test_learner_clip_grad_norm_is_the_threshold_not_the_p_norm(template: str, t
     yaml = CFG_DIR / "torch" / "learners" / f"{template}.yaml"
     built = TorchLearnerBuilder.from_path(yaml)(parameters={"DEFAULT": {"clip_grad_norm": 2.0}})
     module = rendered_module(built, tmp_path)
-    assert "structcast_model.torch.clip_gradients(*_arg0, value=2.0, mode='norm', norm_type=2.0, **_kw0)" in module
+    assert (
+        "structcast_model.torch.layers.clip_gradients(*_arg0, value=2.0, mode='norm', norm_type=2.0, **_kw0)" in module
+    )
 
 
 def test_clip_gradients_value_is_the_l2_bound() -> None:

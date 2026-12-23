@@ -517,7 +517,7 @@ Each entry in `LEARNERS` is a `TorchLearnerBehavior` with the following fields:
 - **`FLOW`** (`list`): Training-time execution graph for this entry. Uses the same entry format as model `FLOW` (see [`FLOW` Entry Format](#flow-entry-format)), plus support for `"eval: ..."` expressions and inline layer instantiation via StructCast patterns.
 - **`INFERENCE_FLOW`** (`list`): Optional inference-time execution graph. When absent, `FLOW` is used for inference as well.
 - **`OPTIMIZER`** (StructCast pattern): A StructCast `ObjectPattern` that constructs the optimizer, called with the named parameters of `TRAINABLE_LAYERS`. It may address `structcast_model.torch.create_opt` directly (through the package: a module path such as `structcast_model.torch.optimizers.create_opt` is emitted as written and fails when the generated script runs), or an optimizer + scheduler composition loaded from a file with `_file_` — see [`examples/torch/optimizers.py`](examples/torch/optimizers.py). Such a composition implements the event protocols itself, so the trainer steps its schedule when it scans the learner's `optimizers`.
-- **`CLIP`** (StructCast pattern or `null`) *(torch only, `TorchLearnerBehavior`)*: Optional gradient-clipping callable. When non-null, the pattern is bound once and called before each optimizer step with the parameters identified by `TRAINABLE_LAYERS`. Set to `null` to disable gradient clipping. `structcast_model.torch.clip_gradients(parameters, value, mode="norm", norm_type=2.0)` clips by total norm (`mode: norm`) or by value (`mode: value`) under every strategy; an infinity `norm_type` is the exception where a rank holds an empty shard, which torch itself refuses. A clipper that hands all gradients to one torch call, such as timm's `dispatch_clip_grad`, can raise on the first step of a tensor-parallel run; point `_addr_` at `clip_gradients` there and keep the same `_bind_`.
+- **`CLIP`** (StructCast pattern or `null`) *(torch only, `TorchLearnerBehavior`)*: Optional gradient-clipping callable. When non-null, the pattern is bound once and called before each optimizer step with the parameters identified by `TRAINABLE_LAYERS`. Set to `null` to disable gradient clipping. `structcast_model.torch.layers.clip_gradients(parameters, value, mode="norm", norm_type=2.0)` clips by total norm (`mode: norm`) or by value (`mode: value`) under every strategy; an infinity `norm_type` is the exception where a rank holds an empty shard, which torch itself refuses. A clipper that hands all gradients to one torch call, such as timm's `dispatch_clip_grad`, can raise on the first step of a tensor-parallel run; point `_addr_` at `clip_gradients` there and keep the same `_bind_`.
 - **`EXTRA`** (`dict`): Extra keyword arguments forwarded to the optimizer or the update logic in general. Default is `{}`.
 
 ```yaml
@@ -540,7 +540,7 @@ LEARNERS:
             criterion: ce_loss
     CLIP:
       - _obj_
-      - _addr_: structcast_model.torch.clip_gradients
+      - _addr_: structcast_model.torch.layers.clip_gradients
       - _bind_: {value: 1.0, mode: norm, norm_type: 2.0}
     EXTRA: {}
     FLOW:

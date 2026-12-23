@@ -76,7 +76,7 @@ LEARNERS:
       {% else %}
       CLIP:
         - _obj_
-        - _addr_: structcast_model.torch.clip_gradients
+        - _addr_: structcast_model.torch.layers.clip_gradients
         - _bind_: {value: {{clip_grad_norm}}, mode: norm, norm_type: 2.0}
       {% endif %}
     EXTRA: {}
