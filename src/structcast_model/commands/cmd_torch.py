@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from functools import partial
+import gc
 from inspect import signature
 import os
 from pathlib import Path
@@ -262,6 +263,22 @@ def _tear_down_failed_rank() -> None:
     sys.stderr.flush()
     abort = getattr(torch.distributed.distributed_c10d, "_abort_process_group", None)
     (abort or torch.distributed.destroy_process_group)()
+
+
+def _tear_down_finished_rank(distributed: bool) -> None:
+    """Destroy the process group of a finished run, once nothing holds the wrapped models anymore.
+
+    gloo stops its threads only when the last reference to the group is dropped, and a DDP wrapper holds one.
+    A wrapper that outlives the call joins them later, while holding the GIL that a thread still releasing its
+    last broadcast may be waiting for: the finished run then hangs, or aborts at interpreter exit. The caller
+    drops its own references first; the collection is for the cycles the wrappers sit in.
+
+    Args:
+        distributed (bool): Whether the run joined a process group at all.
+    """
+    if distributed:
+        gc.collect()
+        torch.distributed.destroy_process_group()
 
 
 def _cap_gpu_memory(device: str, fraction: float | None) -> None:
@@ -603,8 +620,8 @@ def train(  # noqa: PLR0913, PLR0917
         if distributed:
             _tear_down_failed_rank()
         raise
-    if distributed:
-        torch.distributed.destroy_process_group()
+    del models, learner, trainer
+    _tear_down_finished_rank(distributed)
 
 
 __all__ = ["app"]

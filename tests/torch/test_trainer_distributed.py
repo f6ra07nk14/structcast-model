@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from datetime import timedelta
 from functools import partial
+import gc
 from importlib.util import module_from_spec, spec_from_file_location
 import pathlib
 from shutil import copytree
@@ -100,6 +101,9 @@ def _sync_gate_worker(rank: int, world_size: int, init_file: str, result_dir: st
         armed = model.weight.grad.detach().clone()
 
         _report(result_dir, rank, {"unarmed": unarmed, "armed": armed})
+        # gloo joins its threads with the last reference to the group: a DDP wrapper outliving it can hang the exit.
+        del ddp, out
+        gc.collect()
     except Exception:
         traceback.print_exc()
         raise
@@ -283,6 +287,9 @@ def _round_trip_worker(rank: int, world_size: int, init_file: str, result_dir: s
                 "restored": _full_weight(fresh["model"]),
             },
         )
+        # gloo joins its threads with the last reference to the group: a DDP wrapper outliving it can hang the exit.
+        del models, fresh
+        gc.collect()
     except Exception:
         traceback.print_exc()
         raise

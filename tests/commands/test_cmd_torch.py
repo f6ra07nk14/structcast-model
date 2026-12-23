@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, suppress
 from datetime import timedelta
 from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+from time import monotonic, sleep
 import traceback
 from types import SimpleNamespace
 from typing import Any
@@ -1682,6 +1683,50 @@ def test_train_distributed_builds_the_learner_with_wrapped_models(tmp_path: path
     mp.spawn(_ddp_wrapped_models_worker, args=(2, init_file, result_dir), nprocs=2, join=True)
     assert (tmp_path / "results" / "wrap_rank_0_ok").exists()
     assert (tmp_path / "results" / "wrap_rank_1_ok").exists()
+
+
+def _gloo_threads() -> int:
+    """Count the threads gloo runs the collectives of this process on."""
+    count = 0
+    for name in pathlib.Path("/proc/self/task").glob("*/comm"):
+        with suppress(OSError):  # the thread ended after it was listed
+            count += name.read_text().strip() == "pt_gloo_runloop"
+    return count
+
+
+def _ddp_teardown_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
+    """Worker counting the gloo threads right before and right after `train` destroys the process group."""
+    real = dist.destroy_process_group
+    counts: list[int] = []
+
+    def destroy(*args: Any, **kwargs: Any) -> None:
+        counts.append(_gloo_threads())
+        real(*args, **kwargs)
+        deadline = monotonic() + 5  # a joined thread can stay listed for a moment
+        while _gloo_threads() and monotonic() < deadline:
+            sleep(0.01)
+        counts.append(_gloo_threads())
+
+    dist.destroy_process_group = destroy
+    _run_train_on_rank(rank, world_size, init_file, result_dir, _make_training_dataset(), experiment="test-teardown")
+    pathlib.Path(result_dir, f"threads_{rank}.json").write_text(json.dumps(counts))
+
+
+def test_train_distributed_leaves_no_gloo_thread_running(tmp_path: pathlib.Path) -> None:
+    """`train` must let go of the wrapped models before it destroys the group, or a finished run may never exit.
+
+    gloo joins its threads when the last reference to the group is dropped, and a DDP wrapper holds one. A wrapper
+    that outlives the call joins them later, while holding the GIL one of them may be waiting for: the run then hangs,
+    or aborts at interpreter exit. That takes a rare race, but the threads left behind are there every time.
+    """
+    init_file = str(tmp_path / "dist_init_teardown")
+    result_dir = str(tmp_path / "results")
+    os.makedirs(result_dir, exist_ok=True)
+    mp.spawn(_ddp_teardown_worker, args=(2, init_file, result_dir), nprocs=2, join=True)
+    for rank in (0, 1):
+        before, after = json.loads((tmp_path / "results" / f"threads_{rank}.json").read_text())
+        assert before > 0, "gloo names its threads differently now, so the count below proves nothing"
+        assert after == 0, f"rank {rank} still runs {after} gloo threads"
 
 
 def _ddp_gradient_worker(rank: int, world_size: int, init_file: str, result_dir: str) -> None:
