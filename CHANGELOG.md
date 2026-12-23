@@ -1,3 +1,28 @@
+## [7.0.1](https://github.com/f6ra07nk14/structcast-model/compare/v7.0.0...v7.0.1) (2026-12-23)
+
+
+### 📔 Docs
+
+* correct what the column_heads style shows a head reshape ([3e86cb8](https://github.com/f6ra07nk14/structcast-model/commit/3e86cb8ca089886d265826b0151497a0c8e3331d))
+* define gradient clipping and scaling under tensor parallelism ([5a11864](https://github.com/f6ra07nk14/structcast-model/commit/5a11864e1a87b50df16fb73c8f2e2332b5b79775)), closes [#45](https://github.com/f6ra07nk14/structcast-model/issues/45)
+
+
+### 🔧 Fixes
+
+* **cfg:** split SmallLanguageModel by whole heads under tensor parallelism ([dd5e7c3](https://github.com/f6ra07nk14/structcast-model/commit/dd5e7c33366152d6d10f9ea3abefa4a651d72f8e))
+* **torch:** add a GlobalResponseNorm that can reset its parameters ([27a77ec](https://github.com/f6ra07nk14/structcast-model/commit/27a77ec84fce11c0e566f73e2ea18892485c6f2d))
+* **torch:** clip and refuse scaling under a partial tensor-parallel plan ([539178c](https://github.com/f6ra07nk14/structcast-model/commit/539178c49cf535dc07e83aac6cfaafa1e144d108)), closes [#48](https://github.com/f6ra07nk14/structcast-model/issues/48) [#45](https://github.com/f6ra07nk14/structcast-model/issues/45)
+* **torch:** infer shapes on meta with BatchNorm out of training mode ([6a96122](https://github.com/f6ra07nk14/structcast-model/commit/6a96122802df2437b807328c43979978e02ac9d5))
+* **torch:** let FoldExt fold the grid of blocks it takes its size from ([eb96251](https://github.com/f6ra07nk14/structcast-model/commit/eb962511dc98bf4ee75810c0813475615ec8da05))
+* **torch:** release the wrapped models before destroying the process group ([a150020](https://github.com/f6ra07nk14/structcast-model/commit/a150020e05b94c6601205dcfa83f3e1202941c30)), closes [#45](https://github.com/f6ra07nk14/structcast-model/issues/45)
+* **torch:** run the lazy norms on the meta device ([182d096](https://github.com/f6ra07nk14/structcast-model/commit/182d096980ab28e4d7fc75ed94209460e50deb18)), closes [#47](https://github.com/f6ra07nk14/structcast-model/issues/47)
+* update docker context name to match standard configuration ([8df4831](https://github.com/f6ra07nk14/structcast-model/commit/8df4831988a5b7f42e86a093b853cfdcbe0598e8))
+
+
+### 🔨 Refactor
+
+* **torch:** move clip_gradients to structcast_model.torch.layers ([94e6e41](https://github.com/f6ra07nk14/structcast-model/commit/94e6e4139e1e78af2a6a5cf29ffdc18788eab865)), closes [#45](https://github.com/f6ra07nk14/structcast-model/issues/45)
+
 ## [7.0.0](https://github.com/f6ra07nk14/structcast-model/compare/v6.2.1...v7.0.0) (2026-12-22)
 
 
