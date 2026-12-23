@@ -1,6 +1,6 @@
-"""Two-rank gloo tests for the cross-rank semantics no single-process test can observe.
+"""Multi-rank gloo tests for the cross-rank semantics no single-process test can observe.
 
-Each test spawns 2 CPU worker processes, has them write their observations into ``tmp_path``
+Each test spawns 2 CPU worker processes, or 4 for a ``(2, 2)`` mesh, has them write their observations into ``tmp_path``
 and asserts on the collected files, so the assertions cover what actually crossed the ranks:
 deferred gradient all-reduce, rank-0 authority, tracker averaging, checkpoint broadcast,
 ``found_inf`` propagation through the DTensor dispatcher, and what a tensor-parallel split computes.
@@ -9,6 +9,8 @@ deferred gradient all-reduce, rank-0 authority, tracker averaging, checkpoint br
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import timedelta
+from functools import partial
+import gc
 from importlib.util import module_from_spec, spec_from_file_location
 import pathlib
 from shutil import copytree
@@ -33,6 +35,7 @@ from structcast_model.torch.distributed import (
     TensorParallelStrategy,
     sync_gate,
 )
+from structcast_model.torch.layers import clip_gradients
 from structcast_model.torch.trainer import TorchTracker, TorchTrainer, TrainingStateSaver, restore_training_state
 from structcast_model.utils.base import load_any
 from tests import TEST_DIR
@@ -44,7 +47,7 @@ WORLD_SIZE = 2
 
 
 def _init(rank: int, world_size: int, init_file: str) -> None:
-    """Join the 2-process gloo group backing one spawned test."""
+    """Join the gloo group backing one spawned test."""
     dist.init_process_group(
         backend="gloo",
         init_method=f"file://{init_file}",
@@ -98,6 +101,9 @@ def _sync_gate_worker(rank: int, world_size: int, init_file: str, result_dir: st
         armed = model.weight.grad.detach().clone()
 
         _report(result_dir, rank, {"unarmed": unarmed, "armed": armed})
+        # gloo joins its threads with the last reference to the group: a DDP wrapper outliving it can hang the exit.
+        del ddp, out
+        gc.collect()
     except Exception:
         traceback.print_exc()
         raise
@@ -281,6 +287,9 @@ def _round_trip_worker(rank: int, world_size: int, init_file: str, result_dir: s
                 "restored": _full_weight(fresh["model"]),
             },
         )
+        # gloo joins its threads with the last reference to the group: a DDP wrapper outliving it can hang the exit.
+        del models, fresh
+        gc.collect()
     except Exception:
         traceback.print_exc()
         raise
@@ -507,8 +516,7 @@ def test_fsdp2_tensor_parallel_trains_the_model_one_process_would_have(tmp_path:
     """The two wrappers must compose: parallelize first, ``fully_shard`` the result on the data axis.
 
     Two CPU ranks only reach a ``(1, 2)`` mesh, so this pins the composition -- the mesh, the order,
-    and one training step through both -- and not a data axis wider than one. A real ``(2, 2)`` needs
-    four ranks and requires a separate GPU check.
+    and one training step through both -- and not a data axis wider than one.
     """
     pytest.importorskip("torch.distributed.fsdp")
     results = _spawn(_fsdp2_tensor_parallel_worker, tmp_path)
@@ -633,6 +641,88 @@ def test_data_coordinates_follow_the_mesh_not_the_global_rank(tmp_path: pathlib.
 
     assert rank0 == {"single": (0, 1), "ddp": (0, 2), "fsdp2": (0, 2), "tp": (0, 1), "fsdp2_tp": (0, 1)}
     assert rank1 == {"single": (0, 1), "ddp": (1, 2), "fsdp2": (1, 2), "tp": (0, 1), "fsdp2_tp": (0, 1)}
+
+
+# ---------------------------------------------------------------------------
+# Gradient clipping under tensor parallelism
+# ---------------------------------------------------------------------------
+
+_CLIP_PLAN = [("0.up", "column"), ("0.down", "row")]
+"""Names the pair and leaves the layer after it out: what a plan leaves out is what makes the gradients differ in
+kind, and a model converted whole would clip fine without any grouping."""
+
+_CLIP_INPUT = torch.linspace(-1.0, 1.0, 16).reshape(4, 4)
+"""A batch two data slices split evenly, so the mean of their gradients is the full batch's gradient."""
+
+_CLIP_VALUE = 0.05
+_CLIP_CASES = [("norm", 2.0), ("norm", float("inf")), ("value", 2.0)]
+
+
+def _clip_model() -> torch.nn.Module:
+    """Build the pair and the layer after it from one seed, the same on every rank and in the reference."""
+    torch.manual_seed(0)
+    return torch.nn.Sequential(_MLPModel(), torch.nn.Linear(4, 4))
+
+
+def _clip_backward(model: torch.nn.Module, x: torch.Tensor) -> None:
+    """Leave the gradients of a loss that averages over the batch."""
+    ((model(x) - 1.0) ** 2).sum(dim=1).mean().backward()
+
+
+def _clip_worker(rank: int, world_size: int, init_file: str, result_dir: str, *, build: Callable[..., Any]) -> None:
+    """Clip this rank's gradients once per case and report them gathered, with the number of meshes they span."""
+    _init(rank, world_size, init_file)
+    try:
+        strategy = build(device="cpu", parallel_modules=_CLIP_PLAN)
+        clipped = []
+        for mode, norm_type in _CLIP_CASES:
+            model = strategy.wrap(OrderedDict(model=_clip_model()))["model"]
+            _clip_backward(model, _CLIP_INPUT[strategy.data_rank :: strategy.data_world_size])
+            clip_gradients(model.parameters(), _CLIP_VALUE, mode=mode, norm_type=norm_type)
+            clipped.append({name: _full(p.grad) for name, p in model.named_parameters()})
+        meshes = {getattr(p.grad, "device_mesh", None) for p in model.parameters()}
+        _report(result_dir, rank, {"meshes": len(meshes), "clipped": clipped})
+    except Exception:
+        traceback.print_exc()
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("build", "world_size"),
+    [
+        (TensorParallelStrategy, 2),
+        (partial(FullyShardedTensorParallelStrategy, tensor_parallel_size=2), 2),
+        (partial(FullyShardedTensorParallelStrategy, tensor_parallel_size=2), 4),
+    ],
+    ids=["tp-2", "fsdp2-tp-1x2", "fsdp2-tp-2x2"],
+)
+def test_clipping_under_tensor_parallelism_matches_one_process(
+    build: Callable[..., Any], world_size: int, tmp_path: pathlib.Path
+) -> None:
+    """The bound a run asks for is on the whole model's gradient, however many meshes hold it.
+
+    torch refuses such a mix, and the obvious way around it -- clipping each mesh by its own norm -- raises
+    nothing and trains a different model. So the gradients are compared with torch's clipping of the full batch
+    on one process, on every rank: a coefficient that differed between ranks would show in the gathered ones.
+    """
+    pytest.importorskip("torch.distributed.fsdp")
+    results = _spawn(partial(_clip_worker, build=build), tmp_path, world_size)
+
+    assert all(result["meshes"] > 1 for result in results)  # one mesh alone would not exercise the combination
+    for case, (mode, norm_type) in enumerate(_CLIP_CASES):
+        reference = _clip_model()
+        _clip_backward(reference, _CLIP_INPUT)
+        # The largest element bounds every p-norm from below, so clipping is active in all of the cases.
+        assert max(p.grad.abs().max() for p in reference.parameters() if p.grad is not None) > 10 * _CLIP_VALUE
+        if mode == "norm":
+            torch.nn.utils.clip_grad_norm_(reference.parameters(), _CLIP_VALUE, norm_type)
+        else:
+            torch.nn.utils.clip_grad_value_(reference.parameters(), _CLIP_VALUE)
+        expected = {name: p.grad for name, p in reference.named_parameters()}
+        for result in results:
+            torch.testing.assert_close(result["clipped"][case], expected, rtol=0, atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
