@@ -68,7 +68,11 @@ def _spawn(
     world_size: int = WORLD_SIZE,
 ) -> list[dict[str, Any]]:
     """Run *worker* on *world_size* gloo ranks and return their reported payloads, rank-ordered."""
-    mp.spawn(worker, args=(world_size, str(tmp_path / "dist_init"), str(tmp_path)), nprocs=world_size, join=True)
+    args = (world_size, str(tmp_path / "dist_init"), str(tmp_path))
+    # torch's DTensor caches and default arguments keep the group, and with it the gloo threads, past its destroy. A
+    # thread that waits for the GIL while the interpreter shuts down aborts the rank; a forkserver child exits without
+    # that shutdown.
+    mp.start_processes(worker, args=args, nprocs=world_size, start_method="forkserver")
     return [torch.load(str(tmp_path / f"rank{r}.pt"), weights_only=False) for r in range(world_size)]
 
 
