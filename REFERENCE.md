@@ -983,6 +983,8 @@ Several mistakes in this section change the numbers without an error, and a mesh
 ```python
 # check_split.py, run with: torchrun --standalone --nproc-per-node 2 check_split.py
 import copy
+import os
+import sys
 
 from mypkg.models import Model
 from structcast.core.instantiator import instantiate
@@ -1031,6 +1033,8 @@ if __name__ == "__main__":
         if torch.distributed.get_rank() == 0:
             print(name, getattr(parameter, "placements", "not split"))
     torch.distributed.destroy_process_group()
+    sys.stdout.flush()
+    os._exit(0)  # a gloo thread left over can abort the interpreter's own shutdown (pytorch#179238)
 ```
 
 - **Swapped heads.** The second comparison must fail. This proves that the check notices a wrong head order.

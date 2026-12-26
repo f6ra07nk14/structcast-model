@@ -143,7 +143,9 @@ def _worker(rank: int, world_size: int, package: Path, case: Callable[[Path], No
 
 def _run(case: Callable[[Path], None], package: Path, world_size: int = 2) -> None:
     """Run *case* on *world_size* ranks, each in a process of its own: a sharding rule is global to one."""
-    mp.spawn(_worker, args=(world_size, package, case), nprocs=world_size, join=True)
+    # torch's DTensor caches keep the group, and with it the gloo threads, past its destroy. A thread that waits for
+    # the GIL while the interpreter shuts down aborts the rank; a forkserver child exits without that shutdown.
+    mp.start_processes(_worker, args=(world_size, package, case), nprocs=world_size, start_method="forkserver")
 
 
 def _plans_case(package: Path, shape_error: str) -> None:
