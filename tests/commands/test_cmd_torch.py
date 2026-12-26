@@ -8,6 +8,7 @@ from contextlib import contextmanager, redirect_stderr, suppress
 from datetime import timedelta
 from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
+from inspect import signature
 import io
 import json
 import os
@@ -24,6 +25,7 @@ import torch.multiprocessing as mp
 from torch.utils._python_dispatch import TorchDispatchMode, _get_current_dispatch_mode_stack
 from typer import Typer
 from typer.testing import CliRunner
+from yaml import full_load
 
 from structcast_model.base_trainer import BaseInfo
 from structcast_model.builders.torch import TorchBuilder, TorchLearnerBuilder
@@ -783,6 +785,7 @@ def _invoke_train(
     resume: str | None = None,
     dcp: bool | None = None,
     gpu_memory_fraction: float | None = None,
+    strategy_pattern: Any = None,
 ) -> None:
     """Invoke the ``train`` callback with real modules, patching only the dataset instantiation."""
     if training_data is None:
@@ -824,8 +827,13 @@ def _invoke_train(
             ci=ci,
             dist_backend=None,
             dist_url=None,
-            strategy_pattern=None,
+            strategy_pattern=strategy_pattern,
         )
+
+
+def _recorded_arguments(run: Any) -> dict[str, Any]:
+    """Return what *run* logged as arguments.yaml, where `shapes` leaves tuple tags only a full load reads."""
+    return full_load(mlflow.artifacts.load_text(f"{run.info.artifact_uri}/arguments.yaml"))
 
 
 def test_train_ci_mode_end_to_end(tmp_path: pathlib.Path) -> None:
@@ -851,6 +859,27 @@ def test_train_ci_mode_end_to_end(tmp_path: pathlib.Path) -> None:
             "weights.pt",
             "resume.pt",
         }
+
+
+@pytest.mark.parametrize("given", ["inline", "file", "none"])
+def test_train_records_the_strategy_pattern(tmp_path: pathlib.Path, given: str) -> None:
+    """The run records the strategy it was given, which no hand-written `-K` entry of that name may replace.
+
+    A strategy file is recorded by content: its path says nothing once the file is edited or gone. The
+    value goes through the parser `--strategy` declares, which is what turns the path into the content.
+    """
+    content = "[_obj_, {_addr_: structcast_model.torch.SingleDeviceStrategy}]"
+    path = tmp_path / "strategy.yaml"
+    path.write_text(content)
+    option = {"inline": content, "file": str(path), "none": ""}[given]
+
+    parse = signature(_train_callback()).parameters["strategy_pattern"].default.parser
+
+    _invoke_train(tmp_path, epochs=1, strategy_pattern=parse(option), log_arguments=[{"strategy": "manual"}])
+
+    (run,) = mlflow.search_runs(experiment_names=["test-e2e"], output_format="list")
+    pattern = ["_obj_", {"_addr_": "structcast_model.torch.SingleDeviceStrategy"}]
+    assert _recorded_arguments(run)["strategy"] == (None if given == "none" else pattern)
 
 
 def test_train_publishes_the_strategys_data_coordinates_for_the_dataset_patterns(
@@ -889,6 +918,9 @@ def test_train_resumes_from_a_saved_training_state(tmp_path: pathlib.Path) -> No
     runs = mlflow.search_runs(experiment_names=["test-e2e"], output_format="list")
     assert len(runs) == 2
     resumed = max(runs, key=lambda run: run.info.start_time)
+    first = min(runs, key=lambda run: run.info.start_time)
+    assert _recorded_arguments(first)["resume"] is None
+    assert _recorded_arguments(resumed)["resume"] == original["reference"]
     history = MlflowClient().get_metric_history(resumed.info.run_id, "val_loss")
     assert [metric.step for metric in history] == [3]
     resumed_state = next(path for path in (tmp_path / "mlruns").rglob("resume.pt") if resumed.info.run_id in str(path))

@@ -1355,7 +1355,9 @@ def _host_rng_worker(rank: int, rendezvous: str) -> None:
 
 def test_sharded_initializer_rejects_host_rng_and_restores_training_streams(tmp_path: Path) -> None:
     """Host-generated values passed to fill_ bypass Torch's random operator dispatch."""
-    torch.multiprocessing.spawn(_host_rng_worker, args=((tmp_path / "group").as_uri(),), nprocs=2)
+    # forkserver: torch keeps the group's gloo threads, which can abort a rank in the interpreter's shutdown.
+    args = ((tmp_path / "group").as_uri(),)
+    torch.multiprocessing.start_processes(_host_rng_worker, args=args, nprocs=2, start_method="forkserver")
 
 
 def _checkpoint_worker(rank: int, rendezvous: str, directory: Path) -> None:

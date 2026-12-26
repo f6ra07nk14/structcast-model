@@ -24,6 +24,13 @@
   - [API Reference: `trainer.py`](#api-reference-trainerpy)
     - [Utility functions](#utility-functions-1)
     - [Tracking and orchestration](#tracking-and-orchestration)
+  - [Extending a tensor-parallel split (Torch)](#extending-a-tensor-parallel-split-torch)
+    - [Changing module attributes at the split](#changing-module-attributes-at-the-split)
+    - [Custom ops and plain tensors under DTensor](#custom-ops-and-plain-tensors-under-dtensor)
+    - [Choosing the tensor-parallel degree](#choosing-the-tensor-parallel-degree)
+    - [Where user code runs around the split](#where-user-code-runs-around-the-split)
+    - [Writing and loading strategy files](#writing-and-loading-strategy-files)
+    - [Checking a split against one device](#checking-a-split-against-one-device)
   - [API Reference: `optimizers.py`](#api-reference-optimizerspy)
     - [Loggers](#loggers)
     - [State backends](#state-backends)
@@ -736,7 +743,7 @@ Fields: `target` (str), `mode` (`"min"` or `"max"`, default `"min"`), `callbacks
 
 [`src/structcast_model/torch/trainer.py`](src/structcast_model/torch/trainer.py) contains the PyTorch-specific runtime layer. The `DistributedStrategy` implementations it saves states through live in [`src/structcast_model/torch/distributed.py`](src/structcast_model/torch/distributed.py) — `SingleDeviceStrategy`, `DistributedDataParallelStrategy`, `FullyShardedDataParallelStrategy` (FSDP2, `torch>=2.6`), `TensorParallelStrategy`, and `FullyShardedTensorParallelStrategy`, which combines the last two — together with `sync_gate(model, armed)`, the per-call gradient-synchronization gate the generated learners use.
 
-The two tensor-parallel strategies take a `parallel_modules` plan: ordered `(glob over named_modules() paths, style)` pairs, the globs being `shard_modules`' (`*` and `?` never cross a `.`), the first pair matching a path winning. A style is one of `PARALLEL_STYLES` — `"column"` (`ColwiseParallel`), `"row"` (`RowwiseParallel`), `"sequence"` (`SequenceParallel`), `"column_heads"` (`ColwiseParallel(use_local_output=False)`, whose output stays a `DTensor` for an attention head reshape to see the full head count) — or any `ParallelStyle` instance, written as an object pattern inside the strategy pattern. A pattern matching no module in any model is refused as a typo, and a tied parameter landing in two matched modules is refused before anything is parallelized, exactly as `shard_modules` does. `TensorParallelStrategy` builds a one-dimensional mesh over every rank; `FullyShardedTensorParallelStrategy` builds a two-dimensional `(dp, tp)` one, applies the plan on the `tp` submesh first and `fully_shard` on the `dp` submesh after — torchtitan's order — and is what `tensor_parallel_size` sizes. `loss_parallel` is out of scope. A plan converts only the modules it names, so the parameters of everything else — a patch embedding, a class token, the norms, the head — stay plain tensors in the same parameter group, and torch's multi-tensor optimizer path refuses to fuse a group holding both kinds (`aten._foreach_lerp_.Scalar got mixed torch.Tensor and DTensor`, on the first `optimizer.step()`). `scm torch train` therefore runs `split_mixed_param_groups(optimizer)` over every learner optimizer right after the learner is built and before any resume, splitting a mixed group into one subgroup per kind with the same hyperparameters and the same parameter order — arithmetically a no-op, since grouping decides only which updates are fused into one kernel call, but it does mean a tensor-parallel run reports more groups in `param_groups.yaml` and in the `<optimizer>_group<i>_weight_decay` metrics than the same learner does on one device. A group that is already uniform is left untouched, so every other run is unaffected. Gradient clipping meets the same mix, and under the combination also `DTensor` gradients on two meshes; `clip_gradients` takes one norm per mesh and scales every gradient by the one total they combine to, which is what a single device would compute. When all gradients share one mesh it calls torch's own clipping unchanged. `scm torch train` refuses a float16 `GradScaler` under both tensor-parallel strategies.
+The two tensor-parallel strategies take a `parallel_modules` plan: ordered `(glob over named_modules() paths, style)` pairs, the globs being `shard_modules`' (`*` and `?` never cross a `.`), the first pair matching a path winning. A style is one of `PARALLEL_STYLES` — `"column"` (`ColwiseParallel`), `"row"` (`RowwiseParallel`), `"sequence"` (`SequenceParallel`), `"column_heads"` (`ColwiseParallel(use_local_output=False)`, whose output stays a `DTensor` for an attention head reshape to see the full head count) — or any `ParallelStyle` instance, written as an object pattern inside the strategy pattern. [Extending a tensor-parallel split (Torch)](#extending-a-tensor-parallel-split-torch) shows what to do when these styles are not enough for a model, and how to check the result. A pattern matching no module in any model is refused as a typo, and a tied parameter landing in two matched modules is refused before anything is parallelized, exactly as `shard_modules` does. `TensorParallelStrategy` builds a one-dimensional mesh over every rank; `FullyShardedTensorParallelStrategy` builds a two-dimensional `(dp, tp)` one, applies the plan on the `tp` submesh first and `fully_shard` on the `dp` submesh after — torchtitan's order — and is what `tensor_parallel_size` sizes. `loss_parallel` is out of scope. A plan converts only the modules it names, so the parameters of everything else — a patch embedding, a class token, the norms, the head — stay plain tensors in the same parameter group, and torch's multi-tensor optimizer path refuses to fuse a group holding both kinds (`aten._foreach_lerp_.Scalar got mixed torch.Tensor and DTensor`, on the first `optimizer.step()`). `scm torch train` therefore runs `split_mixed_param_groups(optimizer)` over every learner optimizer right after the learner is built and before any resume, splitting a mixed group into one subgroup per kind with the same hyperparameters and the same parameter order — arithmetically a no-op, since grouping decides only which updates are fused into one kernel call, but it does mean a tensor-parallel run reports more groups in `param_groups.yaml` and in the `<optimizer>_group<i>_weight_decay` metrics than the same learner does on one device. A group that is already uniform is left untouched, so every other run is unaffected. Gradient clipping meets the same mix, and under the combination also `DTensor` gradients on two meshes; `clip_gradients` takes one norm per mesh and scales every gradient by the one total they combine to, which is what a single device would compute. When all gradients share one mesh it calls torch's own clipping unchanged. `scm torch train` refuses a float16 `GradScaler` under both tensor-parallel strategies.
 
 Every strategy also reports `data_rank` and `data_world_size`, the run's coordinates on the *data* axis: the global rank and world size under DDP and FSDP2, `0` and `1` under `TensorParallelStrategy` (whose ranks split one model and must therefore consume the identical batch), and the `dp` coordinate and size under the combination. `scm torch train` derives its per-rank seed from `data_rank` rather than the global rank (the process group's rank, which under a SLURM launch is the `SLURM_PROCID` the group was initialized with), and publishes both values as the `DATA_RANK` and `DATA_WORLD_SIZE` environment variables — a dataset is an independently instantiated object pattern the CLI hands nothing to, so a rank-aware loader reads them there. **A loader that shards on the global rank (a bare `torch.utils.data.distributed.DistributedSampler`, whose defaults are the process group's rank and size) is wrong under tensor parallelism**: pass `num_replicas=int(os.environ["DATA_WORLD_SIZE"])` and `rank=int(os.environ["DATA_RANK"])` instead. `sync_gate` needs nothing added for either strategy: a parallelized module is a plain `nn.Module` and DTensor emits each layer's collective inside the operation itself, so there is no deferred bucket to arm, while the combination still ends up with `fully_shard` on the model root, whose reduce-scatter — over the data axis alone — the gate arms as before.
 
@@ -793,7 +800,248 @@ trainer = TorchTrainer(device="cuda", learner=learner, tracker=tracker, data=dat
 
 **`restore_training_state`** loads the stored format, restores counters and best records, and returns the next epoch.
 
-Generated Torch learners accept a keyword-only `__strategy__`. The strategy receives `compile_kw` at construction and prepares the models before the learner creates its optimizers.
+Generated Torch learners accept a keyword-only `__strategy__`. The strategy receives `compile_kw` at construction and prepares the models before the learner creates its optimizers. [Where user code runs around the split](#where-user-code-runs-around-the-split) shows a learner factory that takes it.
+
+---
+
+## Extending a tensor-parallel split (Torch)
+
+The [tensor-parallel paragraph](#api-reference-trainerpy) lists the styles a plan can name. Read this section when a model fails or gives wrong numbers with those styles. The fix is a few lines of your own Python, named in the strategy pattern or imported with the model. Checked on CPU with torch 2.13.0 and 2.16.0. `register_sharding` and `local_map` are experimental in torch and may change.
+
+### Changing module attributes at the split
+
+The forward fails with an error like `RuntimeError: shape '[2, 6, 4, 8]' is invalid for input of size 192`. The module reshapes with a head count from an attribute, as in `view(b, s, self.num_heads, head_dim)`. The plan splits its projections with `column`, so each rank holds only some of the heads, but the attribute still counts all of them. A style can divide the attribute at the split:
+
+```python
+# mypkg/styles.py
+from torch.distributed.tensor.parallel import ParallelStyle
+
+
+class DivideHeads(ParallelStyle):
+    def __init__(self, attributes=("num_heads",)):
+        super().__init__()
+        self.attributes = tuple(attributes)
+
+    def _apply(self, module, device_mesh):
+        size = device_mesh.size()
+        values = {name: getattr(module, name) for name in self.attributes}
+        for name, value in values.items():  # check every attribute before changing any
+            if value % size:
+                raise ValueError(f"{type(module).__name__}.{name}={value} is not divisible by {size}")
+        for name, value in values.items():
+            setattr(module, name, value // size)
+        return module
+```
+
+Name it in the plan, on the module that holds the attribute. For a file that Python cannot import by name, write `{_addr_: styles.DivideHeads, _file_: /path/to/styles.py}`.
+
+```yaml
+# tp.yaml
+- _obj_
+- _addr_: structcast_model.torch.TensorParallelStrategy
+- _bind_:
+    parallel_modules:
+      - ["blocks.*.attn.q", column]
+      - ["blocks.*.attn.k", column]
+      - ["blocks.*.attn.v", column]
+      - ["blocks.*.attn.o", row]
+      - ["blocks.*.attn", [_obj_, {_addr_: mypkg.styles.DivideHeads}, {_call_: {attributes: [num_heads]}}]]
+```
+
+- **Each rank must hold whole heads.** A fused projection laid out as `[3, heads, head_dim]` and split with `column` mixes q, k and v **without an error**. The layout `[heads, 3, head_dim]` splits correctly.
+- **One style per module.** The first entry that matches a path wins. A later entry whose paths are all taken is skipped **without an error**. If a module needs two styles, subclass one of them and divide the attributes before calling `super()._apply`.
+- **Plan order.** Entries apply in the order of the plan, not by depth in the module tree. This matters when a style of yours calls `distribute_module` on a container: list the entries of its children first. `distribute_module` turns every parameter below the container into a DTensor, and splitting such a child afterwards raises.
+- **One style object, many modules.** `_apply` runs once per matched module, in every model and in every EMA shadow. Do not store anything about a single module in the style.
+- **Do not divide the attribute in the model pattern.** If the run has a shape pass, it runs before the split and fails, because the projections still have their full width. A smaller head count passed to the constructor builds a different model.
+
+Three alternatives need no attribute change:
+
+- Reshape with `-1` in place of the head count, if you own the model.
+- Split q, k and v with `column_heads`, so that the module sees the full head count. Every op up to the `row` layer must then accept DTensors (see the next part). On CPU, `scaled_dot_product_attention` with `is_causal=True` does not. Without it, the reshape after the default backend may fail; the math backend (`SDPBackend.MATH`) works.
+- Gather the outputs of the projections. The weights stay split, but every rank receives the full outputs and repeats the whole attention:
+
+```yaml
+# tp_replicated.yaml
+- _obj_
+- _addr_: structcast_model.torch.TensorParallelStrategy
+- _bind_:
+    parallel_modules:
+      - ["blocks.*.attn.q", &gathered [_obj_, {_addr_: torch.distributed.tensor.parallel.ColwiseParallel}, {_call_: {output_layouts: [_obj_, {_addr_: torch.distributed.tensor.Replicate}, _call_]}}]]
+      - ["blocks.*.attn.k", *gathered]
+      - ["blocks.*.attn.v", *gathered]
+      - ["blocks.*.attn.o", [_obj_, {_addr_: torch.distributed.tensor.parallel.RowwiseParallel}, {_call_: {input_layouts: [_obj_, {_addr_: torch.distributed.tensor.Replicate}, _call_]}}]]
+```
+
+### Custom ops and plain tensors under DTensor
+
+`column_heads` hands the next op a DTensor. A custom op then fails with `NotImplementedError: Operator mypkg.double.default does not have a sharding strategy registered`. Register a rule next to the op's definition. Importing the model then registers it on every rank:
+
+```python
+# mypkg/ops.py
+import torch
+from torch.distributed.tensor import Shard
+from torch.distributed.tensor.experimental import register_sharding
+
+
+@torch.library.custom_op("mypkg::double", mutates_args=())
+def double(x: torch.Tensor) -> torch.Tensor:
+    return x * 2
+
+
+double.register_fake(lambda x: torch.empty_like(x))
+double.register_autograd(lambda ctx, grad: grad * 2)
+
+
+@register_sharding(torch.ops.mypkg.double.default)
+def _(x):
+    return [([Shard(x.ndim - 1)], [Shard(x.ndim - 1)])]  # pairs of (outputs, inputs), split on the features
+```
+
+- **A wrong rule gives wrong numbers without an error**, unlike a missing one. [Compare the split with one device](#checking-a-split-against-one-device).
+- **The rule does not cover the backward.** Without `register_autograd`, `backward()` raises `no autograd formula was registered`.
+- **Register a rule only for an op that raises this error.** For any other built-in op, torch may ignore your rule **without an error**, and which ops it ignores changes between torch versions.
+- **For an op you do not own**, put the rule in a module that your model factory imports, or in one that the strategy pattern names with `_addr_`. Do not use `_file_` for it: each `_file_` reference runs the file again.
+- **An op that works on each shard alone**, like `double`, needs no rule if it receives a plain tensor: use `column` instead of `column_heads` on the layer before it. To run a whole function on the local shards, wrap it with `torch.distributed.tensor.experimental.local_map`: `local_map(function, out_placements=[Shard(1)])` returns a callable whose result is a DTensor split on dimension 1.
+
+A forward that combines a DTensor with a plain tensor, such as a mask or a rotary table, fails with `RuntimeError: aten.add.Tensor got mixed torch.Tensor and DTensor`. Put torch's `PrepareModuleInput` style on the submodule that combines them. `input_layouts` states what each positional input is, and `desired_input_layouts` what it must become. A plain tensor that is complete on every rank is `Replicate()`. In these examples the first input is a DTensor of shape `[batch, heads, seq, head_dim]`, split on the heads, and the second is the plain tensor:
+
+- **A mask with all heads in dimension 1** should become `Shard(1)`, so that each rank keeps only its own heads: `PrepareModuleInput(input_layouts=(Shard(1), Replicate()), desired_input_layouts=(Shard(1), Shard(1)))`.
+- **A table without a head dimension** stays `Replicate()` in both arguments.
+- **`torch.distributed.tensor.experimental.implicit_replication()`** also removes the error. It must surround the forward and the backward, or `backward()` can raise the same error. If the plain tensor differs between ranks, the result is wrong **without an error**.
+- **A norm applied to each head** takes `SequenceParallel(sequence_dim=<head dimension>, use_local_output=False)`.
+
+### Choosing the tensor-parallel degree
+
+`TensorParallelStrategy` always splits over every rank. For a smaller degree, use `FullyShardedTensorParallelStrategy` and set `tensor_parallel_size`. The [tensor-parallel paragraph](#api-reference-trainerpy) describes both meshes, and the header of [`fsdp_tp.yaml`](cfg/torch/strategies/fsdp_tp.yaml) gives the rank layout.
+
+Do not install a mesh of your own on `TensorParallelStrategy`, for example in a subclass. With one axis of a larger mesh (`mesh["tp"]`), the run works **without an error** and the results are right, but the other axis only repeats the work. `data_rank` stays 0 and `data_world_size` stays 1, so every group reads the same batch. The two-dimensional mesh itself raises.
+
+### Where user code runs around the split
+
+A fresh `scm torch train` run under tensor parallelism or FSDP2 runs your code in this order:
+
+1. The modules that `--initializer` names are imported, then those that the strategy pattern names.
+2. The model patterns run. The models are on `meta` and not split.
+3. The shape pass runs, if `--shape` is given or the model has a non-empty `input_shapes` attribute. Generated models get it from `INPUT_SHAPES`.
+4. A learner factory (`--learner`) that takes `__strategy__` starts. The generated learner it calls does steps 5 to 7.
+5. The strategy's `wrap` starts.
+6. Each style's `_apply` runs, with the one-dimensional tensor-parallel mesh. Then `wrap` ends.
+7. `--initializer` runs on every rank, for each model it names. It is called once per module that has parameters or buffers of its own, after that module's `reset_parameters`. EMA shadows copy the values of the live model. A resumed run calls it only for modules with non-persistent buffers.
+8. The rest of the factory runs, with the split models.
+
+Change attributes in a style and values in `--initializer`. Use a `wrap` override for work that needs the whole model and the strategy. A factory without `__strategy__` receives models that are already split. Under DDP and on a single device, a fresh run calls `--initializer` before `wrap`, on rank 0, for every module including containers, and a resumed run does not call it.
+
+```python
+# mypkg/training.py
+from mypkg.learner import Learner  # the generated learner
+from structcast_model.torch import TensorParallelStrategy
+
+
+def build_learner(__strategy__, **models):
+    # step 4: the models are not split yet
+    learner = Learner(__strategy__=__strategy__, **models)
+    # step 8: learner.models holds the split models
+    return learner
+
+
+class LoggedTP(TensorParallelStrategy):
+    def wrap(self, models, **kwargs):  # models also holds ema_<name> for each EMA shadow
+        models = super().wrap(models, **kwargs)
+        for name, model in models.items():
+            print(name, {path: getattr(p, "placements", None) for path, p in model.named_parameters()})
+        return models
+```
+
+Name `build_learner` in `--learner`, and `LoggedTP` as the `_addr_` of the strategy pattern. Keep `**kwargs`: the FSDP2 strategies receive a `shadows` keyword, and an override without it raises `TypeError`. Inside `wrap` the parameters of such a run are still on `meta`: they have shapes and placements but no values.
+
+### Writing and loading strategy files
+
+`--strategy` does not render templates. To build several plans from one file, render it with `scm format` and pass the result to `--strategy`. With `column`, this plan fits only a model that reshapes with `-1`:
+
+```yaml
+# tp_template.yaml, render with: scm format tp_template.yaml -p 'DEFAULT: {qkv: column_heads}' -o tp_column_heads.yaml
+PARAMETERS: {DEFAULT: {qkv: column}}
+_jinja_yaml_: |-
+  _obj_:
+    - _addr_: structcast_model.torch.TensorParallelStrategy
+    - _bind_:
+        parallel_modules:
+          - ["blocks.*.attn.q", {{ qkv }}]
+          - ["blocks.*.attn.k", {{ qkv }}]
+          - ["blocks.*.attn.v", {{ qkv }}]
+          - ["blocks.*.attn.o", row]
+```
+
+- **Use the mapping form `_obj_:` in a template.** `scm format` refuses the list form `- _obj_` that the files in `cfg/torch/strategies` use.
+- **Write a style as an object pattern**, not with the YAML tag `!<address>`. The tag builds the object without calling `__init__`.
+- **A plan cannot name the root module.** To apply a style to the root, put the model inside a small module that forwards its arguments. `torch.nn.Sequential` rejects keyword inputs. The shape pass always passes them, and a generated learner does so for a flow whose `INPUTS` is a mapping.
+
+### Checking a split against one device
+
+Several mistakes in this section change the numbers without an error, and a mesh of your own does not even change the numbers. Compare the output and the gradients with one device, and check the layout as well. `Model` here takes `[batch, seq, hidden]` and returns one tensor; adapt the input and the swapped projection to your model:
+
+```python
+# check_split.py, run with: torchrun --standalone --nproc-per-node 2 check_split.py
+import copy
+import os
+import sys
+
+from mypkg.models import Model
+from structcast.core.instantiator import instantiate
+from structcast.utils.base import load_yaml
+import torch
+from torch.distributed.tensor import DTensor
+
+
+def full(tensor):
+    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+
+def compare(strategy, model, reference, x):
+    """Split model, then compare its output and gradients with the unsplit reference."""
+    split = strategy.wrap({"model": model})["model"]
+    output, expected = full(split(x)), reference(x)
+    torch.testing.assert_close(output, expected)
+    output.square().sum().backward()
+    expected.square().sum().backward()
+    parameters = dict(split.named_parameters())
+    for name, parameter in reference.named_parameters():
+        torch.testing.assert_close(full(parameters[name].grad), parameter.grad)
+    return split
+
+
+if __name__ == "__main__":
+    torch.distributed.init_process_group("gloo")
+    strategy = instantiate(load_yaml("tp.yaml"))(device="cpu")
+    torch.manual_seed(0)  # the same weights and input on every rank
+    model, x = Model(), torch.randn(2, 6, 32)
+    split = compare(strategy, copy.deepcopy(model), copy.deepcopy(model), x)
+    wrong = copy.deepcopy(model)
+    with torch.no_grad():  # swap two heads of one projection, with 8 features per head
+        for tensor in (wrong.blocks[0].attn.q.weight, wrong.blocks[0].attn.q.bias):
+            tensor[:16] = tensor[:16].roll(8, 0)
+    noticed = False
+    try:
+        compare(strategy, wrong, copy.deepcopy(model), x)
+    except AssertionError:
+        noticed = True
+    assert noticed, "the comparison does not notice two swapped heads"
+    assert (strategy.data_rank, strategy.data_world_size) == (0, 1)
+    for name, parameter in split.named_parameters():
+        if isinstance(parameter, DTensor):
+            assert parameter.device_mesh.size() == torch.distributed.get_world_size(), name
+        if torch.distributed.get_rank() == 0:
+            print(name, getattr(parameter, "placements", "not split"))
+    torch.distributed.destroy_process_group()
+    sys.stdout.flush()
+    os._exit(0)  # a gloo thread left over can abort the interpreter's own shutdown (pytorch#179238)
+```
+
+- **Swapped heads.** The second comparison must fail. This proves that the check notices a wrong head order.
+- **Placements.** For a linear layer, `column` gives `Shard(dim=0)` for weight and bias. `row` gives `Shard(dim=1)` for the weight and `Replicate()` for the bias.
+- **Mesh size.** The assertion on `device_mesh.size()` finds the redundant mesh of [the degree part](#choosing-the-tensor-parallel-degree), which the comparison cannot see.
+- **FSDP2 with tensor parallelism.** Two assertions of the script need a change there. `data_rank` is `rank // tensor_parallel_size`, and `data_world_size` is the number of ranks divided by `tensor_parallel_size`. Parameters outside the plan are on the data mesh only, so their mesh size is `data_world_size`. Only the forward output was compared with one device there, not the gradients.
+- **Whole runs on CPU.** `scm torch train` needs a deterministic `--initializer` there. It must return `True` for every module it fills, or a module with a random `reset_parameters` raises. See "Sharded initialization" in the [distributed training notes](README.md#distributed-training-notes).
 
 ---
 

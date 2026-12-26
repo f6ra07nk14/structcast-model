@@ -7,6 +7,8 @@
 # cross a "." -- and the first pair matching a path wins. A style is one of column, row, sequence,
 # column_heads (a column split whose output stays a DTensor, so the head reshape after a fused qkv
 # projection still sees the full head count), or an object pattern for any other ParallelStyle.
+# A model that reads its head count from an attribute, or that runs custom ops, may need more than
+# these styles (REFERENCE.md, "Extending a tensor-parallel split (Torch)").
 #
 # The plan below is written for cfg/torch/models/VisionTransformer.yaml and must be adapted to the
 # model it runs on: a pattern matching no module anywhere is refused at wrap time. Every generated
