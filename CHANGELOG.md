@@ -1,3 +1,23 @@
+## [7.0.2](https://github.com/f6ra07nk14/structcast-model/compare/v7.0.1...v7.0.2) (2026-12-26)
+
+
+### 📔 Docs
+
+* **torch:** document extending a tensor-parallel split ([95e6fe6](https://github.com/f6ra07nk14/structcast-model/commit/95e6fe6a2b85f07034585460e49c4ee5f6942247)), closes [#52](https://github.com/f6ra07nk14/structcast-model/issues/52)
+* **torch:** end the documented check without the interpreter's shutdown ([f46b884](https://github.com/f6ra07nk14/structcast-model/commit/f46b8842f97c69124c1558e83e63f4f1bd31d8bd)), closes [pytorch#179238](https://github.com/f6ra07nk14/pytorch/issues/179238)
+
+
+### 🔧 Fixes
+
+* **torch:** record --strategy and --resume in the run's arguments ([22c17b9](https://github.com/f6ra07nk14/structcast-model/commit/22c17b9a0843351e92a5e5589f6e6fd404e192b3)), closes [#53](https://github.com/f6ra07nk14/structcast-model/issues/53)
+
+
+### 🚨 Tests
+
+* **torch:** name both things that keep the process group alive ([60567ec](https://github.com/f6ra07nk14/structcast-model/commit/60567ecd6ee4308e6a6c64b5d3c01b6fb512f9c8))
+* **torch:** start the gloo ranks of the distributed tests with forkserver ([1c0d8a3](https://github.com/f6ra07nk14/structcast-model/commit/1c0d8a34583d49318963cdde07f5bf73b4b3b5cf)), closes [pytorch#179238](https://github.com/f6ra07nk14/pytorch/issues/179238)
+* **torch:** start the host RNG test's ranks with forkserver too ([10c1a26](https://github.com/f6ra07nk14/structcast-model/commit/10c1a2615fc4c65e4cecfdb9f36c8b833ba0bb1a))
+
 ## [7.0.1](https://github.com/f6ra07nk14/structcast-model/compare/v7.0.0...v7.0.1) (2026-12-23)
 
 
